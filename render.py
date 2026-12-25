@@ -10,6 +10,7 @@
     python render.py stop harbour shot 3                stop the running job with all these words in "project: name"
     python render.py first harbour shot 3               move a waiting job to the top
     python render.py remove harbour shot 3              take a waiting job out of the queue
+    python render.py priority harbour garden            these projects go before all others, harbour first. Without names: shows them. "none" clears it
 
 The user can do the same in the window. Stop or remove another project's job only when the user asks for it.
 A job that was stopped or removed ends with exit code 130: do not start it again unless the user asks.
@@ -17,7 +18,7 @@ A job that was stopped or removed ends with exit code 130: do not start it again
 -n is a name that people understand. -m is about how many minutes it takes; without it, the time of earlier runs is used.
 Two lanes. Graphics card (Blender, video encodes, Unity): one at a time, two at once are far slower. --cpu (exports, file conversion): two at once, the second only if there is memory for it.
 A graphics card job (not a hold) also waits while something else is using the card.
-Short jobs may go first: the order is the time of arrival plus the time the job takes, counted as 10 minutes at most. All jobs run below normal priority, so that the PC stays quick for its user.
+Projects with priority go first; what runs is not stopped for them. Within the same priority, short jobs may go first: the order is the time of arrival plus the time the job takes, counted as 10 minutes at most. All jobs run below normal priority, so that the PC stays quick for its user.
 For a progress bar, the command writes "done total what" (such as "37 120 shot 3") over the file named in the environment variable RENDER_PROGRESS.
 If this script is stopped or crashes, its job stops too and the next one starts. Inside a turn it runs commands of the same lane straight away."""
 import collections, ctypes, json, msvcrt, os, re, shutil, statistics, subprocess, sys, threading, time
@@ -37,6 +38,8 @@ def now(place): return HERE / f'now{place}.json'
 def progress(place): return HERE / f'progress{place}.txt'
 def age(since): return long(time.time() - since)
 def long(s): s = max(0, int(s)); return f'{s} s' if s < 60 else f'{s // 60} min' if s < 3600 else f'{s // 3600} h {s % 3600 // 60} min'
+
+def clean(name): return re.sub(r'[^\w .,()-]+', '_', name)          # what a file name can hold
 
 def drop(f):
     """Deletes a file, also when somebody is just reading it."""
@@ -74,15 +77,21 @@ def moved(ticket):
     try: return mark(ticket, 'first').stat().st_mtime_ns
     except OSError: return 0
 
+def priority():
+    """The projects that go before all others, the most important one first."""
+    try: return json.loads((HERE / 'priority.json').read_text(encoding='utf8'))
+    except (OSError, ValueError): return []
+
 def tickets(lane):
     """Who waits, the next one first: [(when it came, seconds it takes or None, name, file)]"""
-    out = []
+    out, ahead = [], [clean(p).casefold() + ', ' for p in priority()]
     for f in HERE.glob('*.ticket' if lane == 'gpu' else '*.cputicket'):
         if mark(f, 'remove').exists(): continue
         came, _, *rest = f.stem.split('~'); came = int(came) / 1e9
         if len(rest) == 1: out.append((0, came, None, rest[0], f)); continue          # from before there were lanes: strictly first come, first served
         takes = int(rest[0]) if rest[0].isdigit() else None; out.append((came + min(MOST, GUESS if takes is None else takes), came, takes, rest[1], f))
-    return [x[1:] for x in sorted(out, key=lambda x: (-moved(x[4]), x[0], x[1], x[4].name))]
+    def rank(name): return next((i for i, p in enumerate(ahead) if name.casefold().startswith(p)), len(ahead))
+    return [x[1:] for x in sorted(out, key=lambda x: (-moved(x[4]), rank(x[3]), x[0], x[1], x[4].name))]
 
 def take(place):
     """The lock, or None if somebody has it. Windows lets go of it when the process ends, however it ends."""
@@ -272,7 +281,7 @@ def tell(verb, words):
     if not words: print(f'render.py: which job? render.py {verb} <words from its project and name>', file=sys.stderr); return 2
     if verb == 'stop': jobs = [(f"{j['project']}: {j['what']}", '', j) for lane in LANES for j in running(lane)]
     else: jobs = [(name.replace(', ', ': ', 1), name, f) for lane in LANES for _, _, name, f in tickets(lane)]          # a ticket's name has a comma, and _ for some signs
-    found = [x for x in jobs if all(w.casefold() in x[0].casefold() or re.sub(r'[^\w .,()-]+', '_', w).casefold() in x[1].casefold() for w in words)]
+    found = [x for x in jobs if all(w.casefold() in x[0].casefold() or clean(w).casefold() in x[1].casefold() for w in words)]
     if len(found) != 1:
         print('render.py: ' + ('more than one job matches' if found else 'no job matches') + ', nothing done.' + ''.join(f'\n  {x[0]}' for x in found or jobs)); return 1
     label, _, job = found[0]; by = folder()
@@ -288,6 +297,9 @@ def main(args):
     if args[0] == 'pause' and len(args) < 3: pause(float(args[1]) if args[1:] else None); print('render.py: paused. Nothing new starts until ' + (f'{args[1]} minutes are over or ' if args[1:] else '') + 'render.py resume'); return 0
     if args == ['resume']: resume(); print('render.py: resumed'); return 0
     if args == ['window']: (HERE / 'window.show').touch(); subprocess.Popen([shutil.which('pythonw'), str(Path(__file__).with_name('render_window.py'))], creationflags=0x8 | 0x200, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); return 0
+    if args[0] == 'priority':
+        if args[1:]: part = HERE / 'priority.part'; part.write_text(json.dumps([] if args[1:] == ['none'] else args[1:]), encoding='utf8'); part.replace(HERE / 'priority.json')          # never seen half written
+        print('render.py: ' + (f"goes first: {', '.join(priority())}" if priority() else 'no project has priority')); return 0
     if args[0] in ('stop', 'first', 'remove'): return tell(args[0], args[1:])
     label, takes, lane = None, None, 'gpu'
     while args and args[0] in ('-n', '-m', '--cpu'):
@@ -305,7 +317,7 @@ def main(args):
     takes = round(hold * 60) if hold else known(project, what) or takes; die_together()          # how long it really took says more than what somebody thinks
     for m in (*HERE.glob('*ticket.first'), *HERE.glob('*ticket.remove')):
         if not m.with_name(m.stem).exists(): drop(m)          # left by a job that is gone
-    came = time.time_ns(); ticket = HERE / (f"{came}~{os.getpid()}v2~{takes or 'x'}~" + re.sub(r'[^\w .,()-]+', '_', f'{project}, {what}')[:120] + ('.ticket' if lane == 'gpu' else '.cputicket'))
+    came = time.time_ns(); ticket = HERE / (f"{came}~{os.getpid()}v2~{takes or 'x'}~" + clean(f'{project}, {what}')[:120] + ('.ticket' if lane == 'gpu' else '.cputicket'))
     mine = os.open(ticket, os.O_CREAT | os.O_WRONLY | os.O_TEMPORARY)          # Windows deletes it when this process ends
     told = got = None; time.sleep(.5)                                            # lets somebody who came at the same moment show up
     while not mark(ticket, 'remove').exists():

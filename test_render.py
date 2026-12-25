@@ -100,6 +100,15 @@ class Queue(unittest.TestCase):
     def smi(self, says):
         fake = self.dir / 'smi.cmd'; fake.write_text(f'@echo {says}\n'); return str(fake)
 
+    def test_projects_with_priority_go_first(self):
+        now = time.time_ns()
+        for i, (name, takes) in enumerate((('films, a', 10), ('garden, b', 10), ('harbour, c', 600), ('harbour side, d', 10))): (self.dir / f'{now + i}~{i}v2~{takes}~{name}.ticket').touch()
+        def order(): return [t[2] for t in render.tickets('gpu')]
+        self.assertEqual(order(), ['films, a', 'garden, b', 'harbour side, d', 'harbour, c'])
+        self.assertIn('goes first: Harbour, garden', self.command('priority', 'Harbour', 'garden')[1]); self.assertEqual(order(), ['harbour, c', 'garden, b', 'films, a', 'harbour side, d'])
+        render.move_first(next(self.dir.glob('*films*'))); self.assertEqual(order()[0], 'films, a')          # the user's own hand counts for more
+        self.assertIn('no project has priority', self.command('priority', 'none')[1]); self.assertEqual(order()[1:], ['garden, b', 'harbour side, d', 'harbour, c'])
+
     def test_a_busy_card_holds_a_job_unless_it_is_moved_to_the_top(self):
         self.env['RENDER_SMI'] = self.smi('90, 8000'); p = self.start('-n', 'card job', sys.executable, '-c', 'pass')
         self.assertIn('in use by something else', p.stdout.readline()); self.assertTrue(render.card_busy()); self.assertEqual(render.running('gpu'), [])
