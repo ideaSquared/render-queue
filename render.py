@@ -1,0 +1,171 @@
+"""Shares this PC between all projects. Put this in front of any heavy command; it waits for its turn, then runs it.
+
+    python render.py -n "Harbour film, shot 3" -m 2 blender -b ...      wait, run, give back the command's exit code
+    python render.py --cpu -n "Export the maps" python export.py           work that does not use the graphics card
+    python render.py hold 20 Unity filming              keep the turn for up to 20 minutes, for work that is many commands. Stop it when done
+    python render.py status                             what runs, who waits, why things failed
+    python render.py window                             the same in a small window that stays on top (render_window.py)
+
+-n is a name that people understand. -m is about how many minutes it takes; without it, the time of earlier runs is used.
+Two lanes. Graphics card (Blender, video encodes, Unity): one at a time, two at once are far slower. --cpu (exports, file conversion): two at once, the second only if there is memory for it.
+Short jobs may go first: the order is the time of arrival plus the time the job takes, counted as 10 minutes at most. All jobs run below normal priority, so that the PC stays quick for its user.
+For a progress bar, the command writes "done total what" (such as "37 120 shot 3") over the file named in the environment variable RENDER_PROGRESS.
+If this script is stopped or crashes, its job stops too and the next one starts. Inside a turn it runs commands of the same lane straight away."""
+import collections, ctypes, json, msvcrt, os, re, shutil, statistics, subprocess, sys, threading, time
+from ctypes import wintypes
+from pathlib import Path
+
+HERE = Path(os.environ.get('RENDER_QUEUE_DIR') or Path.home() / '.claude/tools/render-queue')
+DONE, LOGS = HERE / 'done.jsonl', HERE / 'logs'
+LANES = {'gpu': ('',), 'cpu': ('-cpu1', '-cpu2')}          # the places in each lane, as the endings of their files
+ROOM = 8          # GB of memory that must be free for a second job in the cpu lane
+GUESS, MOST = 180, 600          # seconds: for a job nobody knows anything about, and the most that counts against a long one
+
+def lock(place): return HERE / f'lock{place}'
+def now(place): return HERE / f'now{place}.json'
+def progress(place): return HERE / f'progress{place}.txt'
+def age(since): return long(time.time() - since)
+def long(s): s = max(0, int(s)); return f'{s} s' if s < 60 else f'{s // 60} min' if s < 3600 else f'{s // 3600} h {s % 3600 // 60} min'
+
+def tickets(lane):
+    """Who waits, the next one first: [(when it came, seconds it takes or None, name, file)]"""
+    out = []
+    for f in HERE.glob('*.ticket' if lane == 'gpu' else '*.cputicket'):
+        came, _, *rest = f.stem.split('~'); came = int(came) / 1e9
+        if len(rest) == 1: out.append((0, came, None, rest[0], f)); continue          # from before there were lanes: strictly first come, first served
+        takes = int(rest[0]) if rest[0].isdigit() else None; out.append((came + min(MOST, GUESS if takes is None else takes), came, takes, rest[1], f))
+    return [x[1:] for x in sorted(out, key=lambda x: (x[0], x[1], x[4].name))]
+
+def take(place):
+    """The lock, or None if somebody has it. Windows lets go of it when the process ends, however it ends."""
+    f = os.open(lock(place), os.O_RDWR | os.O_CREAT)
+    try: msvcrt.locking(f, msvcrt.LK_NBLCK, 1); return f
+    except OSError: os.close(f); return None
+
+def running(lane):
+    """What runs in a lane now, with the seconds it takes ('takes', or None) and how far it is ('bar', or None)."""
+    out = []
+    for place in LANES[lane]:
+        f = take(place)
+        if f is not None: os.close(f); continue
+        try: j = json.loads(now(place).read_text(encoding='utf8'))
+        except (OSError, ValueError): j = {'project': '', 'what': 'Just starting', 'since': time.time()}
+        try: a, b, *what = progress(place).read_text(encoding='utf8').split(maxsplit=2); bar = (int(a), int(b), what[0].strip() if what else '') if int(b) else None
+        except (OSError, ValueError): bar = None
+        out.append({**j, 'takes': j.get('takes') or known(j['project'], j['what']), 'bar': bar, 'place': place})
+    return out
+
+def past(n=200):
+    try: return [json.loads(x) for x in DONE.read_text(encoding='utf8').splitlines()[-n:] if x]
+    except (OSError, ValueError): return []
+
+def known(project, what):
+    """The seconds that a job took the last three times it went well, or None."""
+    t = [j['until'] - j['since'] for j in past() if j['code'] == 0 and (j['project'], j['what']) == (project, what)][-3:]
+    return round(statistics.median(t)) if t else None
+
+def starts(lane):
+    """For everybody who waits, in seconds: when they start, or None if something before them could take any time."""
+    free = [None if j['takes'] is None or time.time() - j['since'] > j['takes'] * 1.5 else max(0, j['since'] + j['takes'] - time.time()) for j in running(lane)]; free += [0] * (len(LANES[lane]) - len(free)); out = []
+    for _, takes, _, _ in tickets(lane):
+        first = min(range(len(free)), key=lambda i: (free[i] is None, free[i])); out.append(free[first]); free[first] = None if None in (free[first], takes) else free[first] + takes
+    return out
+
+def note(job):
+    with open(DONE, 'a', encoding='utf8') as f: f.write(json.dumps(job) + '\n')
+    keep = {j.get('log') for j in past()}
+    for f in LOGS.glob('*.txt'):
+        if str(f) not in keep and time.time() - f.stat().st_mtime > 86400: f.unlink()          # its line in the list is gone too
+
+def lost(place):
+    """The last one here, if it was stopped before it could say how it ended."""
+    try: j = json.loads(now(place).read_text(encoding='utf8'))
+    except (OSError, ValueError): return
+    if not j.get('hold') and j['since'] not in [k['since'] for k in past()]: note({**j, 'until': time.time(), 'code': -1, 'why': 'Stopped before it finished (by hand, or its session closed)'})
+
+def why(lines, code):
+    """The line that says what went wrong: the last one that looks like an error, or else the last one."""
+    lines = [re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', x).strip() for x in lines]; lines = [x for x in lines if x]
+    bad = [x for x in lines if re.search(r'\b\w*(error|exception)\b\s*[:\]]|^error|\bfatal\b|no space left|out of memory|cannot |could not |not found|no such file|failed|denied', x, re.I) and not x.startswith(('File "', 'raise ', 'Error: script failed'))]          # Blender's last line only says that there was an error
+    if bad: return bad[-1][:400]
+    if code in (130, 137, 143, 3840, 0xC000013A): return 'Stopped from outside (by hand, or a time limit)'
+    return f'No error message, only exit code {code}.' + (f' The last thing it said: {lines[-1][:250]}' if lines else ' It said nothing')
+
+def run(cmd, log, env):
+    """Runs it and passes on all it says, which is also kept in the log. Gives back its exit code and last lines."""
+    last = collections.deque(maxlen=200); p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    with open(log, 'wb', buffering=0) as f:
+        def follow(pipe, out):
+            half = b''
+            while part := pipe.read(65536):
+                out.write(part); out.flush(); f.write(part); *whole, half = re.split(rb'[\r\n]+', half + part); last.extend(whole)
+            last.append(half)
+        both = [threading.Thread(target=follow, args=a, daemon=True) for a in ((p.stdout, sys.stdout.buffer), (p.stderr, sys.stderr.buffer))]; [t.start() for t in both]
+        code = p.wait(); [t.join(5) for t in both]
+    return code, [x.decode('utf8', 'replace') for x in last]
+
+def status():
+    for lane, name in (('gpu', 'Graphics card'), ('cpu', 'Processor')):
+        jobs = running(lane); print(f'{name}:' + ('' if jobs else ' free'))
+        for j in jobs: print(f"  Running   {j['project']}: {j['what']} ({age(j['since'])}" + (f", {j['bar'][0]} of {j['bar'][1]}" if j['bar'] else '') + (f", takes about {long(j['takes'])}" if j['takes'] else '') + ')')
+        for (came, _, what, _), at in zip(tickets(lane), starts(lane)): print(f'  Waiting   {what} ({age(came)}' + (f', starts in about {long(at)}' if at is not None else '') + ')')
+    for j in past(4)[::-1]:
+        if j['code']: print(f"Failed: {j['project']}: {j['what']}\n  {j.get('why', 'exit code ' + str(j['code']))}" + (f"\n  {j['log']}" if j.get('log') else ''))
+
+def die_together():
+    """Puts this process in a Windows job, so that whatever it starts ends with it, and below normal priority."""
+    class Basic(ctypes.Structure): _fields_ = [('a', ctypes.c_int64), ('b', ctypes.c_int64), ('flags', wintypes.DWORD), ('c', ctypes.c_size_t), ('d', ctypes.c_size_t), ('e', wintypes.DWORD), ('f', ctypes.c_size_t), ('g', wintypes.DWORD), ('h', wintypes.DWORD)]
+    class Limits(ctypes.Structure): _fields_ = [('basic', Basic), ('io', ctypes.c_uint64 * 6), ('m', ctypes.c_size_t * 4)]
+    k = ctypes.WinDLL('kernel32', use_last_error=True); k.CreateJobObjectW.restype = k.GetCurrentProcess.restype = wintypes.HANDLE
+    k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]; k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    job, limits = k.CreateJobObjectW(None, None), Limits(); limits.basic.flags = 0x2000          # kill on close
+    if not (k.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)) and k.AssignProcessToJobObject(job, k.GetCurrentProcess())): raise ctypes.WinError(ctypes.get_last_error())
+    k.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]; k.SetPriorityClass(k.GetCurrentProcess(), 0x4000)          # what it starts gets the same
+
+def memory():
+    """GB of memory that are free."""
+    class Memory(ctypes.Structure): _fields_ = [('size', wintypes.DWORD), ('load', wintypes.DWORD), ('total', ctypes.c_uint64), ('free', ctypes.c_uint64), ('rest', ctypes.c_uint64 * 5)]
+    m = Memory(); m.size = ctypes.sizeof(m); ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)); return m.free / 2 ** 30
+
+def seat(lane, ticket):
+    """A place in the lane, if it is our turn and one is free: (its ending, its lock)."""
+    if [t[3] for t in tickets(lane)[:1]] != [ticket]: return None
+    if lane == 'cpu' and running('cpu') and memory() < ROOM: return None
+    for place in LANES[lane]:
+        f = take(place)
+        if f is not None: return place, f
+
+def main(args):
+    if not args or args[0] in ('-h', '--help'): print(__doc__); return 0
+    HERE.mkdir(parents=True, exist_ok=True)
+    if args == ['status']: status(); return 0
+    if args == ['window']: subprocess.Popen([shutil.which('pythonw'), str(Path(__file__).with_name('render_window.py'))], creationflags=0x8 | 0x200, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); return 0
+    label, takes, lane = None, None, 'gpu'
+    while args and args[0] in ('-n', '-m', '--cpu'):
+        if args[0] == '--cpu': lane, args = 'cpu', args[1:]
+        elif args[0] == '-n': label, args = args[1], args[2:]
+        else: takes, args = round(float(args[1]) * 60), args[2:]
+    if not args: print('render.py: which command?', file=sys.stderr); return 2
+    hold = float(args[1]) if args[0] == 'hold' else 0
+    if not hold:
+        exe = shutil.which(args[0])
+        if not exe: print(f'render.py: cannot find {args[0]}', file=sys.stderr); return 127
+        if os.environ.get('RENDER_TURN') in ('1', 'gpu', lane): return subprocess.call([exe, *args[1:]])          # a turn on the graphics card is good for both
+    project = next((p.name for p in (Path.cwd(), *Path.cwd().parents) if (p / '.git').exists()), Path.cwd().name)
+    what = (label or ' '.join(a if a.startswith('-') else re.split(r'[\\/]', a)[-1] for a in args[2 if hold else 0:]))[:150]          # without a name: the command, without its folders
+    takes = round(hold * 60) if hold else known(project, what) or takes; die_together()          # how long it really took says more than what somebody thinks
+    ticket = HERE / (f"{time.time_ns()}~{os.getpid()}~{takes or 'x'}~" + re.sub(r'[^\w .,()-]+', '_', f'{project}, {what}')[:120] + ('.ticket' if lane == 'gpu' else '.cputicket'))
+    mine = os.open(ticket, os.O_CREAT | os.O_WRONLY | os.O_TEMPORARY)          # Windows deletes it when this process ends
+    told = None; time.sleep(.5)                                                  # lets somebody who came at the same moment show up
+    while not (got := seat(lane, ticket)):
+        busy = '; '.join(f"{j['project']}: {j['what']}" for j in running(lane)) or 'nothing, somebody else is next'
+        if told != busy: print(f'render.py: waiting. Running now: {busy}', flush=True); told = busy
+        time.sleep(2)
+    place, _ = got; lost(place); progress(place).unlink(missing_ok=True); LOGS.mkdir(exist_ok=True); log = LOGS / f"{time.strftime('%Y-%m-%d %H.%M.%S')}{place}.txt"
+    job = {'project': project, 'what': what, 'since': time.time(), 'lane': lane, 'takes': takes, **({'hold': True} if hold else {'log': str(log)})}; now(place).write_text(json.dumps(job), encoding='utf8'); os.close(mine)
+    print('render.py: my turn', flush=True)
+    if hold: time.sleep(hold * 60); print('render.py: the time is up, the turn is given back'); return 0
+    code, lines = run([exe, *args[1:]], log, {**os.environ, 'RENDER_TURN': lane, 'RENDER_PROGRESS': str(progress(place))})
+    note({**job, 'until': time.time(), 'code': code, **({'why': why(lines, code)} if code else {})}); return code
+
+if __name__ == '__main__': sys.exit(main(sys.argv[1:]))
