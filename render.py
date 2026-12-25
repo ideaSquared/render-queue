@@ -87,7 +87,15 @@ def why(lines, code):
     """The line that says what went wrong: the last one that looks like an error, or else the last one."""
     lines = [re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', x).strip() for x in lines]; lines = [x for x in lines if x]
     bad = [x for x in lines if re.search(r'\b\w*(error|exception)\b\s*[:\]]|^error|\bfatal\b|no space left|out of memory|cannot |could not |not found|no such file|failed|denied', x, re.I) and not x.startswith(('File "', 'raise ', 'Error: script failed'))]          # Blender's last line only says that there was an error
+    if bad and 'CalledProcessError: ' in bad[-1]:          # Python only repeats the command it ran: what that command said itself is above the traceback
+        start = max((i for i, x in enumerate(lines) if x.startswith('Traceback ')), default=0); said = lines[:start]
+        tool = re.search(r"Command '\[?['\"]?([^'\",\s]+)", bad[-1]); tool = re.split(r'[\\/]', tool[1])[-1] if tool else 'a command'
+        own = []          # ffmpeg says the cause first, and then what it led to
+        while said and (x := re.match(r'\[[^\]]* @ [0-9a-fx]+\] (.*)', said[-1])): own.insert(0, x[1]); said.pop()
+        own = own[:1] or [x for x in said if x in bad][-1:]
+        return f'{tool}: {own[0]}'[:400] if own else f'{tool} failed' + (f' ({end[0]})' if (end := re.findall(r'(?:returned|died) .*', bad[-1])) else '') + ' and gave no reason'
     if bad: return bad[-1][:400]
+    if code == 1 and not lines: return 'It said nothing. Perhaps it was stopped from outside: taskkill also gives exit code 1'
     if code in (130, 137, 143, 3840, 0xC000013A): return 'Stopped from outside (by hand, or a time limit)'
     return f'No error message, only exit code {code}.' + (f' The last thing it said: {lines[-1][:250]}' if lines else ' It said nothing')
 
