@@ -58,6 +58,20 @@ class Drawing(Case):
         self.assertIn('in use by something else', out); self.assertIn('1   harbour, shot 4', out)
         w.mode(True); self.assertIn('1 waiting', self.texts(w))
 
+    def test_everybody_who_waits_can_be_seen(self):
+        for n in range(1, 41): self.wait(f'harbour, shot {n:02}')
+        w = self.window(); out = self.texts(w); self.assertIn('and 35 more', out); self.assertNotIn('shot 06', out)
+        click = lambda: next(h[1] for h in w.hits if h[1] and h[0][0] == 10 and h[0][1] > 100)()
+        with mock.patch.object(w.w, 'winfo_screenheight', return_value=700):          # room for 10 or so
+            click(); out = self.texts(w); self.assertIn('shot 10', out); self.assertNotIn('shot 40', out); self.assertIn('scroll for more', out)
+            for _ in range(99): w.wheel(mock.Mock(delta=-120))
+            out = self.texts(w); self.assertIn('40   harbour, shot 40', out); self.assertNotIn('shot 01', out)
+            for _ in range(99): w.wheel(mock.Mock(delta=120))
+            self.assertIn('1   harbour, shot 01', self.texts(w))
+        with mock.patch.object(w.w, 'winfo_screenheight', return_value=2000):
+            out = self.texts(w); self.assertIn('shot 40', out); self.assertNotIn('scroll for more', out)
+        click(); self.assertIn('and 35 more', self.texts(w))
+
     def test_paused(self):
         render.pause(40); w = self.window(); out = self.texts(w); self.assertIn('Paused, starts again in about 40 min', out); self.assertIn('Resume', out)
         self.run_job(); render.pause(); self.assertIn('Paused after this job, until you resume', self.texts(w))
