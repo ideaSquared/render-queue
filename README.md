@@ -16,9 +16,25 @@ python render.py --cpu -n "Export the maps" python export.py     # no graphics c
 python render.py hold 20 Unity filming                           # keep the turn, for work that is many commands
 python render.py status                                          # what runs, who waits, why things failed
 python render.py window                                          # the same in a small window
+python render.py pause 60                                        # nothing new starts for an hour (or until resume)
+python render.py resume
+python render.py stop harbour shot 3                             # stop a running job, by words from its project and name
+python render.py first harbour shot 3                            # move a waiting job to the top
+python render.py remove harbour shot 3                           # take a waiting job out
 ```
 
 `python render.py --help` explains the rest.
+
+### The window
+
+- Pause and Resume, a Today view, and a mini mode: one thin strip. Drag it to move it, double-click it to go back.
+- Right-click a job to stop it, move it to the top or take it out of the queue.
+- A solid bar is measured progress; a striped one is an estimate from earlier runs.
+- Closing it leaves an icon by the clock, which tells you when a job fails or the queue is empty. Right-click the icon to quit.
+- The `⋯` menu has "Start at sign-in".
+
+A graphics card job also waits while something else, such as a game, is using the card (NVIDIA only: it asks `nvidia-smi`).
+"Move to the top" starts it anyway.
 
 The queue's state, history and logs are in `~/.claude/tools/render-queue`, not in this repo. Every copy of the script on a PC
 shares them, so there is one queue. `RENDER_QUEUE_DIR` uses another folder, which is a separate queue: use it for tests.
