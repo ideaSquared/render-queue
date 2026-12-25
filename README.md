@@ -21,6 +21,7 @@ python render.py resume
 python render.py stop harbour shot 3                             # stop a running job, by words from its project and name
 python render.py first harbour shot 3                            # move a waiting job to the top
 python render.py remove harbour shot 3                           # take a waiting job out
+python render.py priority harbour garden                         # these projects go before all others ("none" clears it)
 ```
 
 `python render.py --help` explains the rest.
