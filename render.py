@@ -5,9 +5,18 @@
     python render.py hold 20 Unity filming              keep the turn for up to 20 minutes, for work that is many commands. Stop it when done
     python render.py status                             what runs, who waits, why things failed
     python render.py window                             the same in a small window that stays on top (render_window.py)
+    python render.py pause [minutes]                    nothing new starts, for that long or until resume. What runs goes on
+    python render.py resume
+    python render.py stop harbour shot 3                stop the running job with all these words in "project: name"
+    python render.py first harbour shot 3               move a waiting job to the top
+    python render.py remove harbour shot 3              take a waiting job out of the queue
+
+The user can do the same in the window. Stop or remove another project's job only when the user asks for it.
+A job that was stopped or removed ends with exit code 130: do not start it again unless the user asks.
 
 -n is a name that people understand. -m is about how many minutes it takes; without it, the time of earlier runs is used.
 Two lanes. Graphics card (Blender, video encodes, Unity): one at a time, two at once are far slower. --cpu (exports, file conversion): two at once, the second only if there is memory for it.
+A graphics card job (not a hold) also waits while something else is using the card.
 Short jobs may go first: the order is the time of arrival plus the time the job takes, counted as 10 minutes at most. All jobs run below normal priority, so that the PC stays quick for its user.
 For a progress bar, the command writes "done total what" (such as "37 120 shot 3") over the file named in the environment variable RENDER_PROGRESS.
 If this script is stopped or crashes, its job stops too and the next one starts. Inside a turn it runs commands of the same lane straight away."""
@@ -20,6 +29,8 @@ DONE, LOGS = HERE / 'done.jsonl', HERE / 'logs'
 LANES = {'gpu': ('',), 'cpu': ('-cpu1', '-cpu2')}          # the places in each lane, as the endings of their files
 ROOM = 8          # GB of memory that must be free for a second job in the cpu lane
 GUESS, MOST = 180, 600          # seconds: for a job nobody knows anything about, and the most that counts against a long one
+LOAD, SPARE = 60, 1024          # the card is in use by something else from this % of load, or with less than this many MB free
+AGAIN = ' Do not start it again unless the user asks.'
 
 def lock(place): return HERE / f'lock{place}'
 def now(place): return HERE / f'now{place}.json'
@@ -27,20 +38,65 @@ def progress(place): return HERE / f'progress{place}.txt'
 def age(since): return long(time.time() - since)
 def long(s): s = max(0, int(s)); return f'{s} s' if s < 60 else f'{s // 60} min' if s < 3600 else f'{s // 3600} h {s % 3600 // 60} min'
 
+def drop(f):
+    """Deletes a file, also when somebody is just reading it."""
+    for _ in range(20):
+        try: return f.unlink(missing_ok=True)
+        except PermissionError: time.sleep(.05)
+
+def paused():
+    """None, or {'until': when the pause ends, or None if only resume ends it}."""
+    try: until = json.loads((HERE / 'pause.json').read_text(encoding='utf8'))['until']
+    except FileNotFoundError: return None
+    except (OSError, ValueError, KeyError): until = None
+    return None if until is not None and until <= time.time() else {'until': until}
+
+def pause(minutes=None): HERE.mkdir(parents=True, exist_ok=True); (HERE / 'pause.json').write_text(json.dumps({'until': None if minutes is None else time.time() + minutes * 60}), encoding='utf8')
+def resume(): drop(HERE / 'pause.json')
+
+def mark(ticket, kind): return ticket.with_name(f'{ticket.name}.{kind}')
+def unmark(ticket): drop(mark(ticket, 'first')); drop(mark(ticket, 'remove'))
+def can_change(ticket_file): return Path(ticket_file).name.split('~')[1].endswith('v2')          # older ones do not look for marks
+def move_first(ticket_file):
+    f = Path(ticket_file)
+    if can_change(f) and f.exists(): mark(f, 'first').touch()
+def remove(ticket_file, by=None):
+    """by: the project that a command came from, or None for the window."""
+    f = Path(ticket_file); m = mark(f, 'remove')
+    if can_change(f) and f.exists() and not m.exists(): part = mark(f, 'part'); part.write_text(json.dumps({'by': by}), encoding='utf8'); part.replace(m)          # never seen half written
+
+def removed_by(ticket):
+    try: return json.loads(mark(ticket, 'remove').read_text(encoding='utf8'))['by']
+    except (OSError, ValueError, KeyError, TypeError): return None
+
+def moved(ticket):
+    """When the user moved it to the top, or 0."""
+    try: return mark(ticket, 'first').stat().st_mtime_ns
+    except OSError: return 0
+
 def tickets(lane):
     """Who waits, the next one first: [(when it came, seconds it takes or None, name, file)]"""
     out = []
     for f in HERE.glob('*.ticket' if lane == 'gpu' else '*.cputicket'):
+        if mark(f, 'remove').exists(): continue
         came, _, *rest = f.stem.split('~'); came = int(came) / 1e9
         if len(rest) == 1: out.append((0, came, None, rest[0], f)); continue          # from before there were lanes: strictly first come, first served
         takes = int(rest[0]) if rest[0].isdigit() else None; out.append((came + min(MOST, GUESS if takes is None else takes), came, takes, rest[1], f))
-    return [x[1:] for x in sorted(out, key=lambda x: (x[0], x[1], x[4].name))]
+    return [x[1:] for x in sorted(out, key=lambda x: (-moved(x[4]), x[0], x[1], x[4].name))]
 
 def take(place):
     """The lock, or None if somebody has it. Windows lets go of it when the process ends, however it ends."""
     f = os.open(lock(place), os.O_RDWR | os.O_CREAT)
     try: msvcrt.locking(f, msvcrt.LK_NBLCK, 1); return f
     except OSError: os.close(f); return None
+
+def quiet(job, place):
+    """Seconds since the job last wrote to its log or progress file, or None."""
+    times = []
+    for f in () if job.get('hold') else (job.get('log'), progress(place)):
+        try: times.append(os.stat(f).st_mtime)
+        except (OSError, TypeError): pass
+    return max(0, time.time() - max(times)) if times else None
 
 def running(lane):
     """What runs in a lane now, with the seconds it takes ('takes', or None) and how far it is ('bar', or None)."""
@@ -52,12 +108,53 @@ def running(lane):
         except (OSError, ValueError): j = {'project': '', 'what': 'Just starting', 'since': time.time()}
         try: a, b, *what = progress(place).read_text(encoding='utf8').split(maxsplit=2); bar = (int(a), int(b), what[0].strip() if what else '') if int(b) else None
         except (OSError, ValueError): bar = None
-        out.append({**j, 'takes': j.get('takes') or known(j['project'], j['what']), 'bar': bar, 'place': place})
+        out.append({**j, 'takes': j.get('takes') or known(j['project'], j['what']), 'bar': bar, 'place': place, 'quiet': quiet(j, place)})
     return out
 
 def past(n=200):
     try: return [json.loads(x) for x in DONE.read_text(encoding='utf8').splitlines()[-n:] if x]
     except (OSError, ValueError): return []
+
+def today():
+    day = time.localtime()[:3]
+    return [j for j in past(sys.maxsize) if time.localtime(j['until'])[:3] == day]
+
+def stop(job, by=None):
+    """Asks a running job to stop. False if it is too old to listen. by: as for remove."""
+    if not job.get('stops'): return False
+    (HERE / f"stop{job['place']}.json").write_text(json.dumps({'since': job['since'], 'by': by}), encoding='utf8'); return True
+
+def asked(place, since):
+    """The request to stop this very job, or None."""
+    try:
+        a = json.loads((HERE / f'stop{place}.json').read_text(encoding='utf8'))
+        return a if a['since'] == since else None
+    except (OSError, ValueError, KeyError, TypeError): return None
+
+def stuck(job):
+    """It has been quiet for suspiciously long. Only a warning."""
+    return not job.get('hold') and job.get('quiet') is not None and job['quiet'] > (max(600, 3 * job['takes']) if job.get('takes') else 1200)
+
+def card_busy():
+    """Whether a waiting job just found the graphics card in use by something else."""
+    try: return time.time() - (HERE / 'busy.txt').stat().st_mtime < 10
+    except OSError: return False
+
+def card():
+    """(load in %, free MB) of the first graphics card, or None if nobody can say."""
+    smi = shutil.which(os.environ.get('RENDER_SMI') or 'nvidia-smi')
+    if not smi: return None
+    try:
+        r = subprocess.run([smi, '--query-gpu=utilization.gpu,memory.free', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL, creationflags=0x08000000)          # no console window
+        load, free = map(int, r.stdout.splitlines()[0].split(','))
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired): return None
+    return None if r.returncode else (load, free)
+
+def in_use():
+    """Whether something else is using the card. A high load counts only if it is still there a moment later."""
+    a = card()
+    if a and a[1] >= SPARE and a[0] >= LOAD: time.sleep(.7); b = card(); return bool(b) and (b[1] < SPARE or b[0] >= LOAD)
+    return bool(a) and a[1] < SPARE
 
 def known(project, what):
     """The seconds that a job took the last three times it went well, or None."""
@@ -66,7 +163,8 @@ def known(project, what):
 
 def starts(lane):
     """For everybody who waits, in seconds: when they start, or None if something before them could take any time."""
-    free = [None if j['takes'] is None or time.time() - j['since'] > j['takes'] * 1.5 else max(0, j['since'] + j['takes'] - time.time()) for j in running(lane)]; free += [0] * (len(LANES[lane]) - len(free)); out = []
+    free = [None if j['takes'] is None or time.time() - j['since'] > j['takes'] * 1.5 else max(0, j['since'] + j['takes'] - time.time()) for j in running(lane)]; free += [0] * (len(LANES[lane]) - len(free)); out, hold = [], paused()
+    if hold: free = [None if f is None or hold['until'] is None else max(f, hold['until'] - time.time()) for f in free]
     for _, takes, _, _ in tickets(lane):
         first = min(range(len(free)), key=lambda i: (free[i] is None, free[i])); out.append(free[first]); free[first] = None if None in (free[first], takes) else free[first] + takes
     return out
@@ -99,8 +197,8 @@ def why(lines, code):
     if code in (130, 137, 143, 3840, 0xC000013A): return 'Stopped from outside (by hand, or a time limit)'
     return f'No error message, only exit code {code}.' + (f' The last thing it said: {lines[-1][:250]}' if lines else ' It said nothing')
 
-def run(cmd, log, env):
-    """Runs it and passes on all it says, which is also kept in the log. Gives back its exit code and last lines."""
+def run(cmd, log, env, check):
+    """Runs it and passes on all it says, which is also kept in the log. Calls check twice a second meanwhile. Gives back its exit code and last lines."""
     last = collections.deque(maxlen=200); p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
     with open(log, 'wb', buffering=0) as f:
         def follow(pipe, out):
@@ -109,16 +207,21 @@ def run(cmd, log, env):
                 out.write(part); out.flush(); f.write(part); *whole, half = re.split(rb'[\r\n]+', half + part); last.extend(whole)
             last.append(half)
         both = [threading.Thread(target=follow, args=a, daemon=True) for a in ((p.stdout, sys.stdout.buffer), (p.stderr, sys.stderr.buffer))]; [t.start() for t in both]
-        code = p.wait(); [t.join(5) for t in both]
+        while True:
+            try: code = p.wait(.5); break
+            except subprocess.TimeoutExpired: check()
+        [t.join(5) for t in both]
     return code, [x.decode('utf8', 'replace') for x in last]
 
 def status():
+    if p := paused(): print('Paused' + (f" until {time.strftime('%H:%M', time.localtime(p['until']))}" if p['until'] else ' until resume') + ': nothing new starts')
+    if card_busy(): print('The graphics card is in use by something else')
     for lane, name in (('gpu', 'Graphics card'), ('cpu', 'Processor')):
         jobs = running(lane); print(f'{name}:' + ('' if jobs else ' free'))
-        for j in jobs: print(f"  Running   {j['project']}: {j['what']} ({age(j['since'])}" + (f", {j['bar'][0]} of {j['bar'][1]}" if j['bar'] else '') + (f", takes about {long(j['takes'])}" if j['takes'] else '') + ')')
+        for j in jobs: print(f"  Running   {j['project']}: {j['what']} ({age(j['since'])}" + (f", {j['bar'][0]} of {j['bar'][1]}" if j['bar'] else '') + (f", takes about {long(j['takes'])}" if j['takes'] else '') + ')' + (f", may be stuck: nothing heard for {long(j['quiet'])}" if stuck(j) else ''))
         for (came, _, what, _), at in zip(tickets(lane), starts(lane)): print(f'  Waiting   {what} ({age(came)}' + (f', starts in about {long(at)}' if at is not None else '') + ')')
     for j in past(4)[::-1]:
-        if j['code']: print(f"Failed: {j['project']}: {j['what']}\n  {j.get('why', 'exit code ' + str(j['code']))}" + (f"\n  {j['log']}" if j.get('log') else ''))
+        if j['code'] and not j.get('stopped'): print(f"Failed: {j['project']}: {j['what']}\n  {j.get('why', 'exit code ' + str(j['code']))}" + (f"\n  {j['log']}" if j.get('log') else ''))
 
 def die_together():
     """Puts this process in a Windows job, so that whatever it starts ends with it, and below normal priority."""
@@ -135,19 +238,57 @@ def memory():
     class Memory(ctypes.Structure): _fields_ = [('size', wintypes.DWORD), ('load', wintypes.DWORD), ('total', ctypes.c_uint64), ('free', ctypes.c_uint64), ('rest', ctypes.c_uint64 * 5)]
     m = Memory(); m.size = ctypes.sizeof(m); ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)); return m.free / 2 ** 30
 
-def seat(lane, ticket):
+def seat(lane, ticket, hold):
     """A place in the lane, if it is our turn and one is free: (its ending, its lock)."""
-    if [t[3] for t in tickets(lane)[:1]] != [ticket]: return None
+    def turn(): return not paused() and [t[3] for t in tickets(lane)[:1]] == [ticket]
+    if not turn(): return None
+    if lane == 'gpu' and not hold and not moved(ticket) and not running('gpu'):          # no lock is held while we look at the card
+        if in_use(): (HERE / 'busy.txt').touch(); return None
+        if not turn(): return None
     if lane == 'cpu' and running('cpu') and memory() < ROOM: return None
     for place in LANES[lane]:
         f = take(place)
         if f is not None: return place, f
 
+def waiting(lane):
+    """Why a job in this lane does not start yet."""
+    if p := paused(): return 'The queue is paused' + (f" until {time.strftime('%H:%M', time.localtime(p['until']))}" if p['until'] else '')
+    jobs = running(lane)
+    if lane == 'gpu' and not jobs and card_busy(): return 'The graphics card is in use by something else'
+    return 'Running now: ' + ('; '.join(f"{j['project']}: {j['what']}" for j in jobs) or 'nothing, somebody else is next')
+
+def end(job, place, by):
+    """It was asked to stop. Ending this process ends all that the job started (die_together)."""
+    if not job.get('hold'): note({**job, 'until': time.time(), 'code': 130, 'why': f'Stopped with a command, from {by}' if by else 'Stopped by you', 'stopped': True})
+    drop(HERE / f'stop{place}.json')
+    print('render.py: ' + (f'this job was stopped with a command, from {by}.' if by else 'the user stopped this job in the queue window.') + AGAIN, flush=True); os._exit(130)
+
+def folder():
+    """The project of the folder we are in."""
+    return next((p.name for p in (Path.cwd(), *Path.cwd().parents) if (p / '.git').exists()), Path.cwd().name)
+
+def tell(verb, words):
+    """The commands stop, first and remove."""
+    if not words: print(f'render.py: which job? render.py {verb} <words from its project and name>', file=sys.stderr); return 2
+    if verb == 'stop': jobs = [(f"{j['project']}: {j['what']}", '', j) for lane in LANES for j in running(lane)]
+    else: jobs = [(name.replace(', ', ': ', 1), name, f) for lane in LANES for _, _, name, f in tickets(lane)]          # a ticket's name has a comma, and _ for some signs
+    found = [x for x in jobs if all(w.casefold() in x[0].casefold() or re.sub(r'[^\w .,()-]+', '_', w).casefold() in x[1].casefold() for w in words)]
+    if len(found) != 1:
+        print('render.py: ' + ('more than one job matches' if found else 'no job matches') + ', nothing done.' + ''.join(f'\n  {x[0]}' for x in found or jobs)); return 1
+    label, _, job = found[0]; by = folder()
+    if not (stop(job, by) if verb == 'stop' else can_change(job)): print(f'render.py: {label} is from an older render.py that cannot be told, nothing done'); return 1
+    if verb == 'first': move_first(job)
+    elif verb == 'remove': remove(job, by)
+    print('render.py: ' + {'stop': 'asked to stop', 'first': 'moved to the top', 'remove': 'taken out of the queue'}[verb] + f': {label}'); return 0
+
 def main(args):
     if not args or args[0] in ('-h', '--help'): print(__doc__); return 0
     HERE.mkdir(parents=True, exist_ok=True)
     if args == ['status']: status(); return 0
-    if args == ['window']: subprocess.Popen([shutil.which('pythonw'), str(Path(__file__).with_name('render_window.py'))], creationflags=0x8 | 0x200, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); return 0
+    if args[0] == 'pause' and len(args) < 3: pause(float(args[1]) if args[1:] else None); print('render.py: paused. Nothing new starts until ' + (f'{args[1]} minutes are over or ' if args[1:] else '') + 'render.py resume'); return 0
+    if args == ['resume']: resume(); print('render.py: resumed'); return 0
+    if args == ['window']: (HERE / 'window.show').touch(); subprocess.Popen([shutil.which('pythonw'), str(Path(__file__).with_name('render_window.py'))], creationflags=0x8 | 0x200, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); return 0
+    if args[0] in ('stop', 'first', 'remove'): return tell(args[0], args[1:])
     label, takes, lane = None, None, 'gpu'
     while args and args[0] in ('-n', '-m', '--cpu'):
         if args[0] == '--cpu': lane, args = 'cpu', args[1:]
@@ -159,21 +300,33 @@ def main(args):
         exe = shutil.which(args[0])
         if not exe: print(f'render.py: cannot find {args[0]}', file=sys.stderr); return 127
         if os.environ.get('RENDER_TURN') in ('1', 'gpu', lane): return subprocess.call([exe, *args[1:]])          # a turn on the graphics card is good for both
-    project = next((p.name for p in (Path.cwd(), *Path.cwd().parents) if (p / '.git').exists()), Path.cwd().name)
+    project = folder()
     what = (label or ' '.join(a if a.startswith('-') else re.split(r'[\\/]', a)[-1] for a in args[2 if hold else 0:]))[:150]          # without a name: the command, without its folders
     takes = round(hold * 60) if hold else known(project, what) or takes; die_together()          # how long it really took says more than what somebody thinks
-    ticket = HERE / (f"{time.time_ns()}~{os.getpid()}~{takes or 'x'}~" + re.sub(r'[^\w .,()-]+', '_', f'{project}, {what}')[:120] + ('.ticket' if lane == 'gpu' else '.cputicket'))
+    for m in (*HERE.glob('*ticket.first'), *HERE.glob('*ticket.remove')):
+        if not m.with_name(m.stem).exists(): drop(m)          # left by a job that is gone
+    came = time.time_ns(); ticket = HERE / (f"{came}~{os.getpid()}v2~{takes or 'x'}~" + re.sub(r'[^\w .,()-]+', '_', f'{project}, {what}')[:120] + ('.ticket' if lane == 'gpu' else '.cputicket'))
     mine = os.open(ticket, os.O_CREAT | os.O_WRONLY | os.O_TEMPORARY)          # Windows deletes it when this process ends
-    told = None; time.sleep(.5)                                                  # lets somebody who came at the same moment show up
-    while not (got := seat(lane, ticket)):
-        busy = '; '.join(f"{j['project']}: {j['what']}" for j in running(lane)) or 'nothing, somebody else is next'
-        if told != busy: print(f'render.py: waiting. Running now: {busy}', flush=True); told = busy
+    told = got = None; time.sleep(.5)                                            # lets somebody who came at the same moment show up
+    while not mark(ticket, 'remove').exists():
+        if got := seat(lane, ticket, hold): break
+        if told != (reason := waiting(lane)): print(f'render.py: waiting. {reason}', flush=True); told = reason
         time.sleep(2)
-    place, _ = got; lost(place); progress(place).unlink(missing_ok=True); LOGS.mkdir(exist_ok=True); log = LOGS / f"{time.strftime('%Y-%m-%d %H.%M.%S')}{place}.txt"
-    job = {'project': project, 'what': what, 'since': time.time(), 'lane': lane, 'takes': takes, **({'hold': True} if hold else {'log': str(log)})}; now(place).write_text(json.dumps(job), encoding='utf8'); os.close(mine)
+    if mark(ticket, 'remove').exists():          # also if it came just as we got a place
+        by = removed_by(ticket); os.close(mine); unmark(ticket)
+        if got: os.close(got[1])
+        print('render.py: ' + (f'this job was taken out of the queue with a command, from {by}.' if by else 'the user took this job out of the queue in the queue window.') + AGAIN, flush=True); return 130
+    place, _ = got; lost(place); progress(place).unlink(missing_ok=True); drop(HERE / f'stop{place}.json'); LOGS.mkdir(exist_ok=True); log = LOGS / f"{time.strftime('%Y-%m-%d %H.%M.%S')}{place}.txt"
+    job = {'project': project, 'what': what, 'since': time.time(), 'came': came / 1e9, 'lane': lane, 'takes': takes, 'stops': True, **({'hold': True} if hold else {'log': str(log)})}; now(place).write_text(json.dumps(job), encoding='utf8'); os.close(mine); unmark(ticket)
+    del job['stops']          # only what still runs can be stopped
+    def check():
+        if a := asked(place, job['since']): end(job, place, a.get('by'))
     print('render.py: my turn', flush=True)
-    if hold: time.sleep(hold * 60); print('render.py: the time is up, the turn is given back'); return 0
-    code, lines = run([exe, *args[1:]], log, {**os.environ, 'RENDER_TURN': lane, 'RENDER_PROGRESS': str(progress(place))})
+    if hold:
+        over = time.monotonic() + hold * 60
+        while (left := over - time.monotonic()) > 0: check(); time.sleep(min(.5, left))
+        print('render.py: the time is up, the turn is given back'); return 0
+    code, lines = run([exe, *args[1:]], log, {**os.environ, 'RENDER_TURN': lane, 'RENDER_PROGRESS': str(progress(place))}, check)
     note({**job, 'until': time.time(), 'code': code, **({'why': why(lines, code)} if code else {})}); return code
 
 if __name__ == '__main__': sys.exit(main(sys.argv[1:]))
