@@ -29,6 +29,7 @@ python render.py priority harbour garden                         # these project
 ### The window
 
 - Pause and Resume, a Today view, and a mini mode: one thin strip. Drag it to move it, double-click it to go back.
+- When more than five wait, click "and 18 more" to see them all.
 - Right-click a job to stop it, move it to the top or take it out of the queue.
 - A solid bar is measured progress; a striped one is an estimate from earlier runs.
 - Closing it leaves an icon by the clock, which tells you when a job fails or the queue is empty. Right-click the icon to quit.

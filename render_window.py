@@ -27,12 +27,12 @@ class Window:
     def __init__(self, tray=False, hidden=False):
         self.w = tk.Tk(); self.w.withdraw(); self.w.title('Render queue'); self.w.configure(bg=BACK); self.w.resizable(False, False)
         self.c = tk.Canvas(self.w, width=WIDE, height=100, bg=BACK, highlightthickness=0); self.c.pack()
-        self.first, self.hits, self.cache, self.menu, self.grip = {}, [], {}, None, None; self.today_view = False
+        self.first, self.hits, self.cache, self.menu, self.grip = {}, [], {}, None, None; self.today_view = False; self.whole = {}          # the lanes that show everybody who waits: how many rows down each is scrolled
         self.started = time.time(); self.seen = {self.key(j) for j in render.past(50)}; self.since_busy = None; self.counted = []; self.unseen = None
         self.cfg = self.load(); self.mini = self.cfg['mini']; self.shown = self.touched()
         self.events = queue.Queue(); self.tray = render_tray.Tray(self.events) if tray else None
         self.c.bind('<Button-1>', self.press); self.c.bind('<B1-Motion>', self.drag); self.c.bind('<ButtonRelease-1>', self.release)
-        self.c.bind('<Double-Button-1>', lambda _: self.mini and self.mode(False)); self.c.bind('<Button-3>', self.right)
+        self.c.bind('<Double-Button-1>', lambda _: self.mini and self.mode(False)); self.c.bind('<Button-3>', self.right); self.c.bind('<MouseWheel>', self.wheel)
         self.w.bind('<FocusIn>', lambda _: self.look()); self.w.protocol('WM_DELETE_WINDOW', self.hide if tray else self.quit)
         self.w.overrideredirect(self.mini); self.place(); self.read(); self.draw()
         if not hidden: self.w.deiconify(); self.w.attributes('-topmost', True)
@@ -174,6 +174,14 @@ class Window:
     def right(self, e):
         self.look(); (self.hit(e.x, e.y, 2) or self.app_menu)()
 
+    def wheel(self, e):
+        for lane in self.whole: self.whole[lane] -= (e.delta > 0) - (e.delta < 0)          # draw_full keeps it within the list
+        if self.whole: self.draw()
+
+    def toggle_whole(self, lane):
+        if self.whole.pop(lane, None) is None: self.whole[lane] = 0
+        self.draw()
+
     def act(self, f, *args):
         try: f(*args)
         except OSError: pass          # the job has just gone
@@ -287,10 +295,16 @@ class Window:
             for job in jobs: y = self.card(job, name, y)
             if waits and lane == 'gpu' and render.card_busy():
                 self.line(20, y, 'The graphics card is in use by something else', WARN, 9); self.line(20, y + 17, 'Move to the top starts a job anyway', DIM, 8); y += 38
-            for k, ((came, _, what, ticket), soon) in enumerate(list(zip(waits, at))[:5], 1):
+            rows, top = 5, 0
+            if lane in self.whole:          # as many as fit on the screen above what is done; the wheel brings the others
+                rows = max(10, (self.w.winfo_screenheight() - self.w.winfo_y() - y - 270) // 22); top = self.whole[lane] = min(max(0, self.whole[lane]), max(0, len(waits) - rows))
+            for k, ((came, _, what, ticket), soon) in list(enumerate(zip(waits, at), 1))[top:top + rows]:
                 self.line(20, y, f'{k}   {what}', TEXT, 10, room=255); self.line(edge, y, f'in about {long(soon)}' if soon else f'waiting {long(time.time() - came)}', DIM, 9, right=True)
                 self.hits.append(((10, y - 1, WIDE - 10, y + 21), None, lambda t=ticket: self.popup(self.waiting_menu(t)))); y += 22
-            if len(waits) > 5: self.line(20, y, f'and {len(waits) - 5} more', DIM, 9); y += 20
+            if len(waits) > 5:
+                if lane in self.whole and len(waits) > rows: self.line(edge, y, f'{top + 1} to {top + rows} of {len(waits)}, scroll for more', DIM, 9, right=True)
+                self.line(20, y, '▴  Show fewer' if lane in self.whole else f'▾  and {len(waits) - 5} more, click to see all', GO, 9)
+                self.hits.append(((10, y - 1, WIDE - 10, y + 19), lambda lane=lane: self.toggle_whole(lane), None)); y += 20
             if waits or jobs: y += 6
         y = self.draw_today(y + 4) if self.today_view else self.draw_done(y + 4)
         if run or queued: self.line(edge, y, 'Right-click a job for options', '#5d6473', 8, right=True); y += 18
