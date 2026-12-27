@@ -31,7 +31,7 @@ class Stress(unittest.TestCase):
             at = Path(folder) / 'jobs'; at.mkdir(); script = at / 'job.py'; script.write_text(JOB); env = {**os.environ, 'RENDER_QUEUE_DIR': folder, 'RENDER_SMI': 'no-such-smi'}; env.pop('RENDER_TURN', None); jobs = {}
             for i in range(20):
                 lane = 'cpu' if i % 5 < 2 else 'gpu'; name = f'{lane}{i}'
-                jobs[name] = subprocess.Popen([sys.executable, RENDER, *(['--cpu'] if lane == 'cpu' else ['--share']), '-n', name, sys.executable, str(script), str(at), name, lane], env=env, cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                jobs[name] = subprocess.Popen([sys.executable, RENDER, *(['--cpu'] if lane == 'cpu' else []), '-n', name, sys.executable, str(script), str(at), name, lane], env=env, cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             killed = set(); end = time.time() + 100
             try:
                 while any(p.poll() is None for p in jobs.values()):

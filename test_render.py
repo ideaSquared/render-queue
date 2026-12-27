@@ -154,7 +154,7 @@ class Queue(unittest.TestCase):
         render.move_first(render.tickets('gpu')[0][3]); self.finish(p); self.assertEqual(p.returncode, 0)
 
     def test_what_counts_as_a_busy_card(self):
-        for says, busy in (('10, 8000', False), ('10, 8000, 100, 0', False), ('10, 8000, [N/A], [N/A]', False), ('90, 8000', True), ('10, 500', True), ('[N/A], 8000', False)):
+        for says, busy in (('10, 8000', False), ('90, 8000', True), ('10, 500', True), ('[N/A], 8000', False)):
             with mock.patch.dict(os.environ, RENDER_SMI=self.smi(says)): self.assertEqual(bool(render.in_use()), busy, says)
         with mock.patch.dict(os.environ, RENDER_SMI='no-such-smi'): self.assertFalse(render.in_use())
 
@@ -234,39 +234,6 @@ class Queue(unittest.TestCase):
         slow, new = self.start('-n', 'long 1', *job), self.start('-n', 'never seen', *job); self.until(lambda: len(render.tickets('gpu')) == 3)
         code, out = self.command('-n', 'small 1', *job); self.assertEqual(code, 0, out); self.assertEqual([p.poll() for p in (big, slow, new)], [None] * 3)
         self.smi('10, 6000'); [self.finish(p) for p in (big, slow, new)]; self.assertEqual(list(self.dir.glob('*ticket*')), [])
-
-    def ran(self, what, peak=500, took=60, **more):
-        render.note({'project': self.dir.name, 'what': what, 'since': 0, 'until': took, 'code': 0, 'card': peak, 'peak': peak, **more})
-
-    def test_what_we_must_know_before_a_job_may_share_the_card(self):
-        def peak(what): return render.peak(self.dir.name, what)
-        self.ran('a 1'); self.assertIsNone(peak('a 3')); self.ran('a 2', 800); self.assertEqual(peak('a 3'), 1000)
-        self.ran('a 4', shared=True, took=65); self.assertEqual(peak('a 3'), 1000); self.ran('b 1'); self.ran('b 2'); self.ran('b 3', shared=True, took=90); self.assertIsNone(peak('b 1'), 'it was slower')
-        self.ran('a 5', shared=True, code=1); self.assertIsNone(peak('a 3'), 'it failed'); self.ran('unity 1', 0); self.ran('unity 2', 0); self.assertIsNone(peak('unity 3'), 'something else does the work')
-
-    def test_room_for_a_second_job_on_the_card(self):
-        for n in (1, 2): self.ran(f'a {n}', 1600); self.ran(f'b {n}', 800)          # with a quarter more: 2000 and 1000
-        job = {'project': self.dir.name, 'what': 'a 3', 'share': True, 'place': ''}
-        def fits(card, job=job, free=99):
-            with mock.patch.object(render, 'card', side_effect=card if isinstance(card, list) else [card] * 2), mock.patch.object(render, 'memory', return_value=free): return render.beside(job, self.dir.name, 'b 3')
-        self.assertTrue(fits((40, 4600, 10))); self.assertFalse(fits((40, 4500, 10))); render.uses('').write_text('1500'); self.assertTrue(fits((40, 3100, 10)))
-        for no in ([(40, 8000, 10), (70, 8000, 10)], (20, 8000, 100), render.HUNG, None): self.assertFalse(fits(no))
-        self.assertFalse(fits((40, 8000, 10), free=2)); self.assertFalse(fits((40, 8000, 10), {**job, 'share': False}))
-        (self.dir / f'{time.time_ns()}~2v2~x~old.ticket').touch(); self.assertFalse(fits((40, 8000, 10)), 'an older render.py waits')
-
-    def together(self, *second):
-        """Starts a job that shares, and another one. Gives back whether they ran at the same time."""
-        self.env['RENDER_SMI'] = self.smi('10, 8000, 5, 0')
-        for n in (1, 2): self.ran(f'a {n}'); self.ran(f'b {n}')
-        end = self.dir / 'end'; wait = 'import sys, time; from pathlib import Path\nwhile not Path(sys.argv[1]).exists(): time.sleep(.05)'
-        a = self.start('-n', 'a 3', '--share', sys.executable, '-c', wait, str(end)); self.until(lambda: render.running('gpu') and render.running('gpu')[0]['what'] == 'a 3')
-        b = subprocess.Popen([sys.executable, '-c', 'import sys, render; render.ROOM = 0; sys.exit(render.main(sys.argv[1:]))', '-n', 'b 3', *second, sys.executable, '-c', 'import time; time.sleep(1)'], env={**self.env, 'PYTHONPATH': str(Path(RENDER).parent)}, cwd=self.dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); self.addCleanup(b.kill)
-        try: b.wait(8); both = True
-        except subprocess.TimeoutExpired: both = False
-        end.touch(); self.finish(a); self.assertEqual((a.returncode, b.wait(20)), (0, 0)); return both
-
-    def test_two_jobs_share_the_card(self): self.assertTrue(self.together('--share')); self.assertTrue(self.done()['b 3']['shared']); self.assertTrue(self.done()['a 3']['shared'])
-    def test_a_job_that_did_not_say_so_does_not_share(self): self.assertFalse(self.together()); self.assertNotIn('shared', self.done()['b 3'])
 
     def test_a_late_job_is_told_but_goes_on(self):
         job = {'project': 'p', 'what': 'w', 'since': time.time() - 700, 'takes': 100}

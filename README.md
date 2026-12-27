@@ -44,16 +44,11 @@ learns from "part 1") waits until that much is free, for 5 minutes at most. For 
 usually use. While the card does not answer at all, nothing new starts on it. While a job waits for
 memory, one that fits and takes 3 minutes or less may go first. The message says which program uses the most.
 
-### Two jobs on the graphics card
+### Why not two jobs on the graphics card at once
 
-One at a time is the rule. `--share` lets a job run beside another one, if all of this is true:
-
-- both said `--share`: only for work whose result does not depend on time, so never for filming, recording or measuring speed
-- both names (without their numbers) went well at least twice and their memory was measured; neither ever failed beside another job, or took over 20% longer there
-- the card has room for the most that both ever used, a quarter more, and 1.5 GB on top
-- the card and its video encoder are at most half busy, twice in a row (one encode fills the encoder, so two never share), and the PC has 8 GB of memory free
-
-This makes a full card unlikely, not impossible: Windows lets nobody reserve graphics memory, and a game may start at any moment.
+Measured on an 8 GB card with the usual programs open (27 December 2026), one after the other against both at once: two encodes
+53 s and 52 s, a Blender render and an encode 28 s and 34 s, two small Blender renders 35 s and 308 s. An encode fills the video
+encoder, and two renders do not fit in the memory.
 
 ### Updates
 
