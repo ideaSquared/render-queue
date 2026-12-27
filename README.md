@@ -21,6 +21,7 @@ python render.py resume
 python render.py stop harbour shot 3                             # stop a running job, by words from its project and name
 python render.py first harbour shot 3                            # move a waiting job to the top
 python render.py remove harbour shot 3                           # take a waiting job out
+python render.py update                                          # the newest version, if its tests pass here
 python render.py priority harbour garden                         # these projects go before all others ("none" clears it)
 ```
 
@@ -40,7 +41,24 @@ A graphics card job also waits while something else, such as a game, is using th
 
 The queue also remembers how much graphics memory a job used. The next one of that name (numbers in it do not count, so "part 2"
 learns from "part 1") waits until that much is free, for 5 minutes at most. For a new name it goes by what the project's jobs
-usually use. While the card does not answer at all, nothing new starts on it. The message says which program uses the most.
+usually use. While the card does not answer at all, nothing new starts on it. While a job waits for
+memory, one that fits and takes 3 minutes or less may go first. The message says which program uses the most.
+
+### Two jobs on the graphics card
+
+One at a time is the rule. `--share` lets a job run beside another one, if all of this is true:
+
+- both said `--share`: only for work whose result does not depend on time, so never for filming, recording or measuring speed
+- both names (without their numbers) went well at least twice and their memory was measured; neither ever failed beside another job, or took over 20% longer there
+- the card has room for the most that both ever used, a quarter more, and 1.5 GB on top
+- the card is at most half busy, twice in a row, and the PC has 8 GB of memory free
+
+This makes a full card unlikely, not impossible: Windows lets nobody reserve graphics memory, and a game may start at any moment.
+
+### Updates
+
+`python render.py update` fetches the newest `main`, runs its tests in a folder of its own, and only then makes it live. The window
+starts again by itself.
 
 ### Stopped and frozen jobs
 
@@ -51,7 +69,10 @@ usually use. While the card does not answer at all, nothing new starts on it. Th
   graphics card job, the reason also says how much graphics memory was free at that moment.
 - A command that only waits for a program outside the queue, such as an open Unity Editor, looks the same. Start it with
   `--with Unity`: then what Unity does counts as its work. An honest `-m`, or some output now and then, helps too.
+- If `render.py` itself is killed, its job ends with it. What survives that is ended before the next job starts,
+  unless it began in the last tenths of a second.
 - Time that the PC slept does not count.
+- A job that works but takes three times as long as expected, and at least 10 minutes, is not stopped. The window tells you once.
 
 The queue's state, history and logs are in `~/.claude/tools/render-queue`, not in this repo. Every copy of the script on a PC
 shares them, so there is one queue. `RENDER_QUEUE_DIR` uses another folder, which is a separate queue: use it for tests.
