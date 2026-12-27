@@ -16,8 +16,9 @@ The user can do the same in the window. Stop or remove another project's job onl
 A job that was stopped or removed ends with exit code 130: do not start it again unless the user asks.
 
 -n is a name that people understand. -m is about how many minutes it takes; without it, the time of earlier runs is used.
+--with Unity is for a command that waits for a program outside the queue, such as the open Unity Editor: work that this program does counts as work of the job, so that it does not look frozen.
 Two lanes. Graphics card (Blender, video encodes, Unity): one at a time, two at once are far slower. --cpu (exports, file conversion): two at once, the second only if there is memory for it.
-A graphics card job (not a hold) also waits while something else is using the card, and up to 5 minutes for as much free graphics memory as it used before (jobs whose names differ only in numbers count as the same).
+A graphics card job (not a hold) also waits while something else is using the card, and up to 5 minutes for as much free graphics memory as it used before (jobs whose names differ only in numbers count as the same; for a new name, as the project's jobs usually use).
 Projects with priority go first; what runs is not stopped for them. Within the same priority, short jobs may go first: the order is the time of arrival plus the time the job takes, counted as 10 minutes at most. All jobs run below normal priority, so that the PC stays quick for its user.
 For a progress bar, the command writes "done total what" (such as "37 120 shot 3") over the file named in the environment variable RENDER_PROGRESS.
 A job that is frozen (it says nothing and does no work, for 10 minutes or three times as long as it takes or as -m says) is stopped and ends with exit code 124: find out why before you start it again.
@@ -32,6 +33,7 @@ LANES = {'gpu': ('',), 'cpu': ('-cpu1', '-cpu2')}          # the places in each 
 ROOM = 8          # GB of memory that must be free for a second job in the cpu lane
 GUESS, MOST = 180, 600          # seconds: for a job nobody knows anything about, and the most that counts against a long one
 LOAD, SPARE = 60, 1024          # the card is in use by something else from this % of load, or with less than this many MB free
+ANSWER, HUNG = 10, (0, -1)          # seconds that nvidia-smi gets, and what card() says if it needs more
 PATIENCE = 300          # seconds that a job waits for the graphics memory it used before. Then it tries with what there is
 FROZEN = 600          # seconds without a word before a job may be stuck. If it did no work in that time either, it is stopped
 BUSY = 'The graphics card is in use by something else'
@@ -125,8 +127,14 @@ def running(lane):
     return out
 
 def past(n=200):
-    try: return [json.loads(x) for x in DONE.read_text(encoding='utf8').splitlines()[-n:] if x]
-    except (OSError, ValueError): return []
+    try: lines = DONE.read_text(encoding='utf8', errors='replace').splitlines()[-n:]
+    except OSError: return []
+    out = []
+    for x in lines:
+        try: j = json.loads(x)
+        except ValueError: continue          # half written, when the power went. The others still count
+        if isinstance(j, dict) and 'code' in j and 'until' in j: out.append(j)
+    return out
 
 def today():
     day = time.localtime()[:3]
@@ -155,14 +163,15 @@ def card_busy():
     except OSError: return ''
 
 def card():
-    """(load in %, free MB) of the first graphics card, or None if nobody can say."""
+    """(load in %, free MB) of the first graphics card, HUNG if it does not answer, or None if nobody can say."""
     smi = shutil.which(os.environ.get('RENDER_SMI') or 'nvidia-smi')
     if not smi: return None
     try:
-        r = subprocess.run([smi, '--query-gpu=utilization.gpu,memory.free', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL, creationflags=0x08000000)          # no console window
-        load, free = map(int, r.stdout.splitlines()[0].split(','))
-    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired): return None
-    return None if r.returncode else (load, free)
+        p = subprocess.Popen([smi, '--query-gpu=utilization.gpu,memory.free', '--format=csv,noheader,nounits'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, stdin=subprocess.DEVNULL, creationflags=0x08000000)          # no console window
+        load, free = map(int, p.communicate(timeout=ANSWER)[0].splitlines()[0].split(','))
+    except subprocess.TimeoutExpired: p.kill(); return HUNG          # does not wait for its end: with a hung driver that may never come
+    except (OSError, ValueError, IndexError): return None
+    return None if p.returncode else (load, free)
 
 @functools.cache
 def counter():
@@ -201,15 +210,18 @@ def most_used():
 def gb(mb): return f'{mb / 1024:.1f} GB'
 
 def needs(project, what):
-    """MB of graphics memory that were enough the last three times this job, or one whose name differs only in numbers, went well. 0 if nobody knows."""
+    """MB of graphics memory that were enough the last three times this job, or one whose name differs only in numbers, went well.
+    For a new name: what the project's jobs usually need. 0 if nobody knows."""
     def same(name): return re.sub(r'\d+', '#', name)
-    return max([j['card'] for j in past() if j['code'] == 0 and 'card' in j and (j['project'], same(j['what'])) == (project, same(what))][-3:], default=0)
+    went = [j for j in past() if j['code'] == 0 and 'card' in j and j['project'] == project]; own = [j['card'] for j in went if same(j['what']) == same(what)][-3:]
+    return max(own) if own else round(statistics.median(j['card'] for j in went[-10:])) if went else 0
 
 def in_use(need=0):
     """Why a job that needs so many MB cannot use the card now, or ''. A high load counts only if it is still there a moment later."""
     a = card()
     if a and a[1] >= max(SPARE, need) and a[0] >= LOAD: time.sleep(.7); a = card()
     if not a: return ''
+    if a == HUNG: return 'The graphics card does not answer. If this stays, restart the PC'
     if a[1] < max(SPARE, need): return f'The graphics card has {gb(a[1])} of memory free, the next job needs about {gb(max(SPARE, need))}' + most_used()
     return BUSY if a[0] >= LOAD else ''
 
@@ -227,10 +239,17 @@ def starts(lane):
     return out
 
 def note(job):
-    with open(DONE, 'a', encoding='utf8') as f: f.write(json.dumps(job) + '\n')
-    keep = {j.get('log') for j in past()}
-    for f in LOGS.glob('*.txt'):
-        if str(f) not in keep and time.time() - f.stat().st_mtime > 86400: f.unlink()          # its line in the list is gone too
+    try:
+        with open(DONE, 'a', encoding='utf8') as f: f.write(json.dumps(job) + '\n')
+        keep = {j.get('log') for j in past()}
+        for f in LOGS.glob('*.txt'):
+            if str(f) not in keep and time.time() - f.stat().st_mtime > 86400: f.unlink()          # its line in the list is gone too
+    except OSError as e: say(f'render.py: could not write everything down: {e}')          # a full disk must not change how the job ended
+
+def say(text):
+    """For the end of a job: its terminal may be gone."""
+    try: print(text, flush=True)
+    except (OSError, ValueError): pass
 
 def lost(place):
     """The last one here, if it was stopped before it could say how it ended."""
@@ -257,7 +276,8 @@ def why(lines, code):
 class Tree:
     """A process and all that it started, directly or not. A Windows job alone misses some: what a venv's python starts leaves every job it is in.
     Each is held by a handle, so that Windows cannot give its number to another process."""
-    def __init__(self, pid, job=None):
+    def __init__(self, pid, job=None, helper=None):
+        self.helper = helper and helper.casefold().removesuffix('.exe')          # a program outside the queue that does its work
         k = self.k = ctypes.WinDLL('kernel32'); k.OpenProcess.restype = k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE; k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         for f in (k.Process32FirstW, k.Process32NextW, k.GetProcessTimes, k.TerminateProcess, k.WaitForSingleObject, k.CloseHandle, k.AssignProcessToJobObject): f.argtypes = None
         self.job, self.held, self.work, self.since, self.next, self.card = job, {}, 0, time.monotonic(), 0, 0; self.hold(pid); self.find()
@@ -276,21 +296,30 @@ class Tree:
         """Looks for new ones."""
         class Entry(ctypes.Structure): _fields_ = [('size', wintypes.DWORD), ('a', wintypes.DWORD), ('pid', wintypes.DWORD), ('b', ctypes.c_size_t), ('c', wintypes.DWORD * 2), ('parent', wintypes.DWORD), ('d', wintypes.LONG), ('e', wintypes.DWORD), ('name', wintypes.WCHAR * 260)]
         e = Entry(); e.size = ctypes.sizeof(e); shot = wintypes.HANDLE(self.k.CreateToolhelp32Snapshot(2, 0)); all_, more = [], self.k.Process32FirstW(shot, ctypes.byref(e))
-        while more: all_.append((e.pid, e.parent)); more = self.k.Process32NextW(shot, ctypes.byref(e))
+        while more: all_.append((e.pid, e.parent, e.name)); more = self.k.Process32NextW(shot, ctypes.byref(e))
         self.k.CloseHandle(shot); new = True
         while new:
             new = False
-            for pid, parent in all_:
+            for pid, parent, _ in all_:
                 if parent in self.held and pid not in self.held and pid != os.getpid() and self.hold(pid):
                     if self.times(pid)[0] < self.times(parent)[0]: self.k.CloseHandle(self.held.pop(pid))          # older than its parent: that number was somebody else's before
                     else: new = True
+        self.helpers = [pid for pid, _, name in all_ if self.helper and name.casefold().removesuffix('.exe') == self.helper]
+
+    def helped(self):
+        """The processor time that the program outside the queue used."""
+        work = 0
+        for pid in set(self.helpers) - set(self.held):
+            if h := self.k.OpenProcess(0x1000, False, pid): t = [ctypes.c_uint64() for _ in range(4)]; self.k.GetProcessTimes(wintypes.HANDLE(h), *map(ctypes.byref, t)); self.k.CloseHandle(wintypes.HANDLE(h)); work += t[2].value + t[3].value
+        return work
 
     def idle(self):
         """Seconds in which all of them together did next to nothing: less than a second of processor time. Looks every 2.5 seconds, because a look takes 25 ms."""
         if time.monotonic() < self.next: return time.monotonic() - self.since
-        self.next = time.monotonic() + 2.5; self.find(); work = sum(self.times(p)[1] for p in self.held) / 1e7
+        if self.next and (gap := time.monotonic() - self.next) > 30: self.since += gap          # the PC slept: that is not the job's fault
+        self.next = time.monotonic() + 2.5; self.find(); work = (sum(self.times(p)[1] for p in self.held) + self.helped()) / 1e7
         users = card_users(); self.card = max(self.card, sum(users[p] for p in self.held))          # the most graphics memory it had, in MB
-        if work - self.work > 1: self.work, self.since = work, time.monotonic()
+        if abs(work - self.work) > 1: self.work, self.since = work, time.monotonic()
         return time.monotonic() - self.since
 
     def alive(self): return [p for p, h in self.held.items() if self.k.WaitForSingleObject(h, 0)]
@@ -304,14 +333,18 @@ class Tree:
             for p in left: self.k.TerminateProcess(self.held[p], 1)
             time.sleep(.1)
 
-def run(cmd, log, env, check, job=None):
+def run(cmd, log, env, check, job=None, helper=None):
     """Runs it and passes on all it says, which is also kept in the log. Calls check with its Tree twice a second meanwhile. Gives back its exit code and last lines."""
-    last = collections.deque(maxlen=200); p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0); tree = Tree(p.pid, job)
+    last = collections.deque(maxlen=200); p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0); tree = Tree(p.pid, job, helper)
     with open(log, 'wb', buffering=0) as f:
         def follow(pipe, out):
             half = b''
             while part := pipe.read(65536):
-                out.write(part); out.flush(); f.write(part); *whole, half = re.split(rb'[\r\n]+', half + part); last.extend(whole)
+                for to in (out, f):
+                    try: to.write(part); to.flush()
+                    except (OSError, ValueError):          # the terminal is gone or the disk is full. Who stops reading here stops the job
+                        if to is out: os.dup2(os.open(os.devnull, os.O_WRONLY), out.fileno())          # or Python ends with its own exit code, because it cannot write the rest
+                *whole, half = re.split(rb'[\r\n]+', half + part); last.extend(whole)
             last.append(half)
         both = [threading.Thread(target=follow, args=a, daemon=True) for a in ((p.stdout, sys.stdout.buffer), (p.stderr, sys.stderr.buffer))]; [t.start() for t in both]
         while True:
@@ -367,17 +400,17 @@ def waiting(lane):
 
 def halt(job, tree):
     """It is frozen: nobody else gets a turn until it is gone."""
-    full = f'. The graphics card had {gb(a[1])} of memory free' + most_used() if job['lane'] == 'gpu' and (a := card()) else ''          # before it is gone
+    full = f'. The graphics card had {gb(a[1])} of memory free' + most_used() if job['lane'] == 'gpu' and (a := card()) and a != HUNG else '. The graphics card does not answer' if job['lane'] == 'gpu' and a else ''          # before it is gone
     left = tree.end(); why = f"Frozen: it said nothing for {long(job['quiet'])} and did no work, so the queue stopped it{full}" + (f'. {len(left)} of its processes cannot be ended' if left else '')
     note({**{k: v for k, v in job.items() if k not in ('quiet', 'place')}, 'until': time.time(), 'code': 124, 'why': why})
-    print(f'render.py: {why}. Find out why before you start it again. A full graphics card can do this.', flush=True); os._exit(124)
+    say(f'render.py: {why}. Find out why before you start it again. A full graphics card can do this.'); os._exit(124)
 
 def end(job, place, by, tree=None):
     """It was asked to stop. The turn is given back when all that the job started is gone."""
-    if tree and (left := tree.end()): print(f'render.py: {len(left)} of its processes cannot be ended: {left}', flush=True)
+    if tree and (left := tree.end()): say(f'render.py: {len(left)} of its processes cannot be ended: {left}')
     if not job.get('hold'): note({**job, 'until': time.time(), 'code': 130, 'why': f'Stopped with a command, from {by}' if by else 'Stopped by you', 'stopped': True})
     drop(HERE / f'stop{place}.json')
-    print('render.py: ' + (f'this job was stopped with a command, from {by}.' if by else 'the user stopped this job in the queue window.') + AGAIN, flush=True); os._exit(130)
+    say('render.py: ' + (f'this job was stopped with a command, from {by}.' if by else 'the user stopped this job in the queue window.') + AGAIN); os._exit(130)
 
 def folder():
     """The project of the folder we are in."""
@@ -408,9 +441,10 @@ def main(args):
         if args[1:]: part = HERE / 'priority.part'; part.write_text(json.dumps([] if args[1:] == ['none'] else args[1:]), encoding='utf8'); part.replace(HERE / 'priority.json')          # never seen half written
         print('render.py: ' + (f"goes first: {', '.join(priority())}" if priority() else 'no project has priority')); return 0
     if args[0] in ('stop', 'first', 'remove'): return tell(args[0], args[1:])
-    label, takes, lane = None, None, 'gpu'
-    while args and args[0] in ('-n', '-m', '--cpu'):
+    label, takes, lane, helper = None, None, 'gpu', None
+    while args and args[0] in ('-n', '-m', '--cpu', '--with'):
         if args[0] == '--cpu': lane, args = 'cpu', args[1:]
+        elif args[0] == '--with': helper, args = args[1], args[2:]
         elif args[0] == '-n': label, args = args[1], args[2:]
         else: takes, args = round(float(args[1]) * 60), args[2:]
     if not args: print('render.py: which command?', file=sys.stderr); return 2
@@ -438,21 +472,21 @@ def main(args):
         by = removed_by(ticket); os.close(mine); unmark(ticket)
         if got: os.close(got[1])
         print('render.py: ' + (f'this job was taken out of the queue with a command, from {by}.' if by else 'the user took this job out of the queue in the queue window.') + AGAIN, flush=True); return 130
-    place, _ = got; lost(place); progress(place).unlink(missing_ok=True); drop(HERE / f'stop{place}.json'); LOGS.mkdir(exist_ok=True); log = LOGS / f"{time.strftime('%Y-%m-%d %H.%M.%S')}{place}.txt"
+    place, _ = got; lost(place); drop(progress(place)); drop(HERE / f'stop{place}.json'); LOGS.mkdir(exist_ok=True); log = LOGS / f"{time.strftime('%Y-%m-%d %H.%M.%S')}{place}.txt"
     job = {'project': project, 'what': what, 'since': time.time(), 'came': came / 1e9, 'lane': lane, 'takes': takes, 'said': said, 'stops': True, **({'hold': True} if hold else {'log': str(log)})}; now(place).write_text(json.dumps(job), encoding='utf8'); os.close(mine); unmark(ticket)
     del job['stops']          # only what still runs can be stopped
     free = card() if lane == 'gpu' and not hold else None
     def check(tree=None):
         if a := asked(place, job['since']): end(job, place, a.get('by'), tree)
         idle = tree.idle() if tree else 0
-        if tree and free: job['card'] = min(tree.card, free[1])          # it went well with this much free, so it never needs more
+        if tree and free and free != HUNG: job['card'] = min(tree.card, free[1])          # it went well with this much free, so it never needs more
         if idle > FROZEN and stuck(j := {**job, 'quiet': quiet(job, place)}): halt(j, tree)
     print('render.py: my turn', flush=True)
     if hold:
         over = time.monotonic() + hold * 60
         while (left := over - time.monotonic()) > 0: check(); time.sleep(min(.5, left))
         print('render.py: the time is up, the turn is given back'); return 0
-    code, lines = run([exe, *args[1:]], log, {**os.environ, 'RENDER_TURN': lane, 'RENDER_PROGRESS': str(progress(place))}, check, group)
+    code, lines = run([exe, *args[1:]], log, {**os.environ, 'RENDER_TURN': lane, 'RENDER_PROGRESS': str(progress(place))}, check, group, helper)
     note({**job, 'until': time.time(), 'code': code, **({'why': why(lines, code)} if code else {})}); return code
 
 if __name__ == '__main__': sys.exit(main(sys.argv[1:]))

@@ -1,5 +1,5 @@
 """Runs render.py as people do, each test against its own empty queue, never the PC's real one."""
-import ctypes, json, os, subprocess, sys, tempfile, time, unittest
+import ctypes, json, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 import render
@@ -157,6 +157,7 @@ class Queue(unittest.TestCase):
         for mb in (3000, 4000, 3500): self.used('film, part 2 of 3', mb)
         self.used('film, part 3 of 3', 6000, code=1); self.used('other', 5000); render.note({'project': self.dir.name, 'what': 'film, part 1 of 3', 'since': 0, 'until': time.time(), 'code': 0})          # the last one is from an older render.py
         self.assertEqual(render.needs(self.dir.name, 'film, part 3 of 12'), 4000); self.assertEqual(render.needs('elsewhere', 'film, part 3 of 12'), 0)
+        self.assertEqual(render.needs(self.dir.name, 'a new name'), 4000)          # the middle one of 7000, 3000, 4000, 3500 and 5000
 
     def test_a_job_waits_for_the_memory_it_used_before(self):
         self.env['RENDER_SMI'] = self.smi('10, 3000'); self.used('big 1', 5000); p = self.start('-n', 'big 2', sys.executable, '-c', 'pass')
@@ -167,6 +168,29 @@ class Queue(unittest.TestCase):
         self.env['RENDER_SMI'] = self.smi('10, 3000'); self.used('big 1', 5000)
         code, out = self.changed('render.PATIENCE = 1', '-n', 'big 2', sys.executable, '-c', 'import time; time.sleep(2)'); self.assertEqual(code, 0, out); self.assertIn('needs about', out)
         self.assertLessEqual(self.done()['big 2']['card'], 3000)          # so the next one does not wait for more than was enough
+
+    def test_a_card_that_does_not_answer_holds_a_job(self):
+        slow = self.dir / 'slow.cmd'; slow.write_text('@ping -n 4 127.0.0.1 >nul\n')
+        with mock.patch.dict(os.environ, RENDER_SMI=str(slow)), mock.patch.object(render, 'ANSWER', .3): self.assertIn('does not answer', render.in_use())
+
+    def test_a_job_goes_on_when_its_terminal_is_gone(self):
+        end = self.dir / 'end'; job = 'import sys; from pathlib import Path\nfor i in range(40): print("x" * 20000, flush=True)\nPath(sys.argv[1]).write_text("done")'
+        p = self.start('-n', 'alone', sys.executable, '-c', job, str(end)); self.assertIn('my turn', p.stdout.readline()); p.stdout.close(); self.assertEqual(p.wait(30), 0); self.assertTrue(end.exists()); self.assertEqual(self.done()['alone']['code'], 0)
+
+    def test_a_broken_line_does_not_lose_the_history(self):
+        self.used('good', 1); f = open(render.DONE, 'a'); f.write('{"what": \n[1]\n'); f.close(); self.used('later', 1); self.assertEqual([j['what'] for j in render.past()], ['good', 'later'])
+
+    def test_a_full_disk_does_not_change_how_a_job_ended(self):
+        with mock.patch('builtins.open', side_effect=OSError(28, 'No space left on device')), mock.patch.object(render, 'say') as say: render.note({'code': 0, 'until': 0}); say.assert_called_once()
+
+    def test_time_asleep_is_not_idle_time(self):
+        tree = render.Tree(os.getpid()); tree.idle(); tree.next -= 3600; tree.since -= 3600; self.assertLess(tree.idle(), 60)
+
+    def test_work_of_a_program_outside_the_queue_counts(self):
+        own = self.dir / 'outside.exe'; shutil.copy(Path(os.environ['SystemRoot']) / 'System32/ping.exe', own); p = subprocess.Popen([own, '-n', '60', '127.0.0.1'], stdout=subprocess.DEVNULL); self.addCleanup(p.wait); self.addCleanup(p.kill)
+        me = render.Tree(os.getpid(), helper='Outside'); self.assertEqual(me.helpers, [p.pid]); self.assertGreaterEqual(me.helped(), 0)
+        with mock.patch.object(me, 'helped', return_value=9e7): me.since -= 500; self.assertLess(me.idle(), 5)
+        code, out = self.changed('render.FROZEN = 3; render.Tree.helped = lambda t: __import__("time").time() * 1e7 if t.helper == "unity" else 0', '-n', 'asks Unity', '-m', '0.01', '--with', 'Unity.exe', sys.executable, '-c', 'import time; time.sleep(9)'); self.assertEqual(code, 0, out)
 
     def test_the_most_memory_that_all_its_processes_had(self):
         with mock.patch.object(render, 'card_users', side_effect=[render.collections.Counter({os.getpid(): n, -1: 9000}) for n in (100, 700, 300)]):
