@@ -35,13 +35,13 @@ LANES = {'gpu': ('', '-gpu2'), 'cpu': ('-cpu1', '-cpu2')}          # the places 
 ROOM = 8          # GB of memory that must be free for a second job in the cpu lane
 GUESS, MOST = 180, 600          # seconds: for a job nobody knows anything about, and the most that counts against a long one
 LOAD, SPARE = 60, 1024          # the card is in use by something else from this % of load, or with less than this many MB free
-ANSWER, HUNG = 10, (0, -1)          # seconds that nvidia-smi gets, and what card() says if it needs more
+ANSWER, HUNG = 10, (0, -1, 100)          # seconds that nvidia-smi gets, and what card() says if it needs more
 PATIENCE = 300          # seconds that a job waits for the graphics memory it used before. Then it tries with what there is
 FROZEN = 600          # seconds without a word before a job may be stuck. If it did no work in that time either, it is stopped
 MEMORY = 'of memory free'
 BUSY = 'The graphics card is in use by something else'
 SHORT = 180          # seconds: a job that takes no longer may pass one that waits for graphics memory
-CALM, EXTRA = 50, 1536          # a second job joins one on the card only up to this % of load, and if this many MB stay free
+CALM, EXTRA = 50, 1536          # a second job joins one on the card only up to this % of load, of its video encoder too, and if this many MB stay free
 SLOWER = 1.2          # a job that took this many times as long beside another one runs alone from then on
 AGAIN = ' Do not start it again unless the user asks.'
 
@@ -185,15 +185,16 @@ def card_busy():
     except OSError: return ''
 
 def card():
-    """(load in %, free MB) of the first graphics card, HUNG if it does not answer, or None if nobody can say."""
+    """(load in %, free MB, load of its video encoder or decoder in %) of the first graphics card, HUNG if it does not answer, or None if nobody can say."""
     smi = shutil.which(os.environ.get('RENDER_SMI') or 'nvidia-smi')
     if not smi: return None
     try:
-        p = subprocess.Popen([smi, '--query-gpu=utilization.gpu,memory.free', '--format=csv,noheader,nounits'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, stdin=subprocess.DEVNULL, creationflags=0x08000000)          # no console window
-        load, free = map(int, p.communicate(timeout=ANSWER)[0].splitlines()[0].split(','))
+        p = subprocess.Popen([smi, '--query-gpu=utilization.gpu,memory.free,utilization.encoder,utilization.decoder', '--format=csv,noheader,nounits'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, stdin=subprocess.DEVNULL, creationflags=0x08000000)          # no console window
+        load, free, *video = [x.strip() for x in p.communicate(timeout=ANSWER)[0].splitlines()[0].split(',')]; load, free = int(load), int(free)
+        video = max((int(x) if x.isdigit() else 100 for x in video), default=100)          # its own part of the card: at 100% while the load says 20%. If nobody knows, it may be full
     except subprocess.TimeoutExpired: p.kill(); return HUNG          # does not wait for its end: with a hung driver that may never come
     except (OSError, ValueError, IndexError): return None
-    return None if p.returncode else (load, free)
+    return None if p.returncode else (load, free, video)
 
 @functools.cache
 def counter():
@@ -248,7 +249,7 @@ def beside(job, project, what):
     except (OSError, ValueError): has = 0
     for wait in (.7, 0):          # the load goes up and down
         c = card()
-        if not c or c == HUNG or c[0] > CALM or c[1] < max(0, a - has) + b + EXTRA: return False
+        if not c or c == HUNG or max(c[0], c[2]) > CALM or c[1] < max(0, a - has) + b + EXTRA: return False
         time.sleep(wait)
     return True
 

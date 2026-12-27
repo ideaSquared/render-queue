@@ -154,7 +154,7 @@ class Queue(unittest.TestCase):
         render.move_first(render.tickets('gpu')[0][3]); self.finish(p); self.assertEqual(p.returncode, 0)
 
     def test_what_counts_as_a_busy_card(self):
-        for says, busy in (('10, 8000', False), ('90, 8000', True), ('10, 500', True), ('[N/A], 8000', False)):
+        for says, busy in (('10, 8000', False), ('10, 8000, 100, 0', False), ('10, 8000, [N/A], [N/A]', False), ('90, 8000', True), ('10, 500', True), ('[N/A], 8000', False)):
             with mock.patch.dict(os.environ, RENDER_SMI=self.smi(says)): self.assertEqual(bool(render.in_use()), busy, says)
         with mock.patch.dict(os.environ, RENDER_SMI='no-such-smi'): self.assertFalse(render.in_use())
 
@@ -249,14 +249,14 @@ class Queue(unittest.TestCase):
         job = {'project': self.dir.name, 'what': 'a 3', 'share': True, 'place': ''}
         def fits(card, job=job, free=99):
             with mock.patch.object(render, 'card', side_effect=card if isinstance(card, list) else [card] * 2), mock.patch.object(render, 'memory', return_value=free): return render.beside(job, self.dir.name, 'b 3')
-        self.assertTrue(fits((40, 4600))); self.assertFalse(fits((40, 4500))); render.uses('').write_text('1500'); self.assertTrue(fits((40, 3100)))
-        for no in ([(40, 8000), (70, 8000)], render.HUNG, None): self.assertFalse(fits(no))
-        self.assertFalse(fits((40, 8000), free=2)); self.assertFalse(fits((40, 8000), {**job, 'share': False}))
-        (self.dir / f'{time.time_ns()}~2v2~x~old.ticket').touch(); self.assertFalse(fits((40, 8000)), 'an older render.py waits')
+        self.assertTrue(fits((40, 4600, 10))); self.assertFalse(fits((40, 4500, 10))); render.uses('').write_text('1500'); self.assertTrue(fits((40, 3100, 10)))
+        for no in ([(40, 8000, 10), (70, 8000, 10)], (20, 8000, 100), render.HUNG, None): self.assertFalse(fits(no))
+        self.assertFalse(fits((40, 8000, 10), free=2)); self.assertFalse(fits((40, 8000, 10), {**job, 'share': False}))
+        (self.dir / f'{time.time_ns()}~2v2~x~old.ticket').touch(); self.assertFalse(fits((40, 8000, 10)), 'an older render.py waits')
 
     def together(self, *second):
         """Starts a job that shares, and another one. Gives back whether they ran at the same time."""
-        self.env['RENDER_SMI'] = self.smi('10, 8000')
+        self.env['RENDER_SMI'] = self.smi('10, 8000, 5, 0')
         for n in (1, 2): self.ran(f'a {n}'); self.ran(f'b {n}')
         end = self.dir / 'end'; wait = 'import sys, time; from pathlib import Path\nwhile not Path(sys.argv[1]).exists(): time.sleep(.05)'
         a = self.start('-n', 'a 3', '--share', sys.executable, '-c', wait, str(end)); self.until(lambda: render.running('gpu') and render.running('gpu')[0]['what'] == 'a 3')

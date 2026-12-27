@@ -51,7 +51,7 @@ One at a time is the rule. `--share` lets a job run beside another one, if all o
 - both said `--share`: only for work whose result does not depend on time, so never for filming, recording or measuring speed
 - both names (without their numbers) went well at least twice and their memory was measured; neither ever failed beside another job, or took over 20% longer there
 - the card has room for the most that both ever used, a quarter more, and 1.5 GB on top
-- the card is at most half busy, twice in a row, and the PC has 8 GB of memory free
+- the card and its video encoder are at most half busy, twice in a row (one encode fills the encoder, so two never share), and the PC has 8 GB of memory free
 
 This makes a full card unlikely, not impossible: Windows lets nobody reserve graphics memory, and a game may start at any moment.
 
