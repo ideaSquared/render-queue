@@ -293,8 +293,9 @@ class Window:
                 if not waits: self.line(edge, y - 1, 'free', DIM, 9, right=True)
                 y += 24 if not waits else 20
             for job in jobs: y = self.card(job, name, y)
-            if waits and lane == 'gpu' and render.card_busy():
-                self.line(20, y, 'The graphics card is in use by something else', WARN, 9); self.line(20, y + 17, 'Move to the top starts a job anyway', DIM, 8); y += 38
+            if waits and lane == 'gpu' and (busy := render.card_busy()):
+                i = self.c.create_text(20, y, text=busy, fill=WARN, font=('Segoe UI', 9), anchor='nw', width=edge - 20); y = self.c.bbox(i)[3] + 2
+                self.line(20, y, 'Move to the top starts a job anyway', DIM, 8); y += 21
             rows, top = 5, 0
             if lane in self.whole:          # as many as fit on the screen above what is done; the wheel brings the others
                 rows = max(10, (self.w.winfo_screenheight() - self.w.winfo_y() - y - 270) // 22); top = self.whole[lane] = min(max(0, self.whole[lane]), max(0, len(waits) - rows))
