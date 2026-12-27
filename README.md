@@ -38,14 +38,20 @@ python render.py priority harbour garden                         # these project
 A graphics card job also waits while something else, such as a game, is using the card (NVIDIA only: it asks `nvidia-smi`).
 "Move to the top" starts it anyway.
 
+The queue also remembers how much graphics memory a job used. The next one of that name (numbers in it do not count, so "part 2"
+learns from "part 1") waits until that much is free, for 5 minutes at most. For a new name it goes by what the project's jobs
+usually use. While the card does not answer at all, nothing new starts on it. The message says which program uses the most.
+
 ### Stopped and frozen jobs
 
 - Stopping a job ends everything it started, and the next one waits until all of that is gone. What a job leaves running when it
   finishes is ended too.
-- A job is frozen when it says nothing for 10 minutes (or three times as long as it usually takes, if that is longer; 20 minutes
-  if nobody knows) and uses next to no processor time in that time. The queue stops it, and it ends with exit code 124.
-- A command that only waits for a program outside the queue, such as an open Unity Editor, looks the same. Give it an honest `-m`,
-  or let it print something now and then.
+- A job is frozen when it says nothing for 10 minutes (or three times as long as it usually takes or as `-m` says, if that is longer; 20 minutes
+  if nobody knows) and uses next to no processor time in that time. The queue stops it, and it ends with exit code 124. For a
+  graphics card job, the reason also says how much graphics memory was free at that moment.
+- A command that only waits for a program outside the queue, such as an open Unity Editor, looks the same. Start it with
+  `--with Unity`: then what Unity does counts as its work. An honest `-m`, or some output now and then, helps too.
+- Time that the PC slept does not count.
 
 The queue's state, history and logs are in `~/.claude/tools/render-queue`, not in this repo. Every copy of the script on a PC
 shares them, so there is one queue. `RENDER_QUEUE_DIR` uses another folder, which is a separate queue: use it for tests.

@@ -1,5 +1,5 @@
 """Runs render.py as people do, each test against its own empty queue, never the PC's real one."""
-import ctypes, json, os, subprocess, sys, tempfile, time, unittest
+import ctypes, json, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 import render
@@ -94,12 +94,15 @@ class Queue(unittest.TestCase):
 
     def frozen(self, name, job, *args):
         """Runs a job in a queue that calls a job frozen after 3 seconds."""
-        p = subprocess.Popen([sys.executable, '-c', 'import sys, render; render.FROZEN = 3; sys.exit(render.main(sys.argv[1:]))', '-n', name, '-m', '0.01', sys.executable, '-c', job, *args], env={**self.env, 'PYTHONPATH': str(Path(RENDER).parent)}, cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        return self.changed('render.FROZEN = 3', '-n', name, '-m', '0.01', sys.executable, '-c', job, *args)
+
+    def changed(self, setting, *args):
+        p = subprocess.Popen([sys.executable, '-c', f'import sys, render; {setting}; sys.exit(render.main(sys.argv[1:]))', *args], env={**self.env, 'PYTHONPATH': str(Path(RENDER).parent)}, cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(p.stdout.close); self.addCleanup(p.kill); out = self.finish(p); return p.returncode, out
 
     def test_a_frozen_job_is_stopped(self):
-        pid = self.dir / 'pid'; code, out = self.frozen('ice', self.LEAVES, str(pid), '60'); self.assertEqual(code, 124, out); self.assertIn('Frozen', out); self.assertTrue(self.held(pid)(0))
-        j = self.done()['ice']; self.assertEqual(j['code'], 124); self.assertNotIn('stopped', j); self.assertIn('Frozen', self.command('status')[1])
+        self.env['RENDER_SMI'] = self.smi('10, 2048'); pid = self.dir / 'pid'; code, out = self.frozen('ice', self.LEAVES, str(pid), '60'); self.assertEqual(code, 124, out); self.assertIn('Frozen', out); self.assertTrue(self.held(pid)(0))
+        j = self.done()['ice']; self.assertEqual(j['code'], 124); self.assertNotIn('stopped', j); self.assertIn('Frozen', self.command('status')[1]); self.assertIn('had 2.0 GB of memory free', j['why'])
 
     def test_a_silent_job_that_works_is_left_alone(self): self.assertEqual(self.frozen('busy', 'import time; end = time.time() + 8\nwhile time.time() < end: pass')[0], 0)
     def test_a_job_that_talks_is_left_alone(self): self.assertEqual(self.frozen('chatty', 'import time\nfor i in range(8): print(i, flush=True); time.sleep(1)')[0], 0)
@@ -144,8 +147,58 @@ class Queue(unittest.TestCase):
 
     def test_what_counts_as_a_busy_card(self):
         for says, busy in (('10, 8000', False), ('90, 8000', True), ('10, 500', True), ('[N/A], 8000', False)):
-            with mock.patch.dict(os.environ, RENDER_SMI=self.smi(says)): self.assertEqual(render.in_use(), busy, says)
+            with mock.patch.dict(os.environ, RENDER_SMI=self.smi(says)): self.assertEqual(bool(render.in_use()), busy, says)
         with mock.patch.dict(os.environ, RENDER_SMI='no-such-smi'): self.assertFalse(render.in_use())
+
+    def used(self, what, card, code=0): render.note({'project': self.dir.name, 'what': what, 'since': 0, 'until': time.time(), 'code': code, 'card': card})
+
+    def test_what_a_job_needs_comes_from_its_last_runs(self):
+        self.used('film, part 1 of 3', 7000)
+        for mb in (3000, 4000, 3500): self.used('film, part 2 of 3', mb)
+        self.used('film, part 3 of 3', 6000, code=1); self.used('other', 5000); render.note({'project': self.dir.name, 'what': 'film, part 1 of 3', 'since': 0, 'until': time.time(), 'code': 0})          # the last one is from an older render.py
+        self.assertEqual(render.needs(self.dir.name, 'film, part 3 of 12'), 4000); self.assertEqual(render.needs('elsewhere', 'film, part 3 of 12'), 0)
+        self.assertEqual(render.needs(self.dir.name, 'a new name'), 4000)          # the middle one of 7000, 3000, 4000, 3500 and 5000
+
+    def test_a_job_waits_for_the_memory_it_used_before(self):
+        self.env['RENDER_SMI'] = self.smi('10, 3000'); self.used('big 1', 5000); p = self.start('-n', 'big 2', sys.executable, '-c', 'pass')
+        said = p.stdout.readline(); self.assertIn('has 2.9 GB of memory free, the next job needs about 4.9 GB', said); self.assertIn('has 2.9 GB', self.command('status')[1]); self.assertEqual(render.running('gpu'), [])
+        self.smi('10, 6000'); self.finish(p); self.assertEqual(p.returncode, 0)
+
+    def test_it_does_not_wait_for_memory_for_ever(self):
+        self.env['RENDER_SMI'] = self.smi('10, 3000'); self.used('big 1', 5000)
+        code, out = self.changed('render.PATIENCE = 1', '-n', 'big 2', sys.executable, '-c', 'import time; time.sleep(2)'); self.assertEqual(code, 0, out); self.assertIn('needs about', out)
+        self.assertLessEqual(self.done()['big 2']['card'], 3000)          # so the next one does not wait for more than was enough
+
+    def test_a_card_that_does_not_answer_holds_a_job(self):
+        slow = self.dir / 'slow.cmd'; slow.write_text('@ping -n 4 127.0.0.1 >nul\n')
+        with mock.patch.dict(os.environ, RENDER_SMI=str(slow)), mock.patch.object(render, 'ANSWER', .3): self.assertIn('does not answer', render.in_use())
+
+    def test_a_job_goes_on_when_its_terminal_is_gone(self):
+        end = self.dir / 'end'; job = 'import sys; from pathlib import Path\nfor i in range(40): print("x" * 20000, flush=True)\nPath(sys.argv[1]).write_text("done")'
+        p = self.start('-n', 'alone', sys.executable, '-c', job, str(end)); self.assertIn('my turn', p.stdout.readline()); p.stdout.close(); self.assertEqual(p.wait(30), 0); self.assertTrue(end.exists()); self.assertEqual(self.done()['alone']['code'], 0)
+
+    def test_a_broken_line_does_not_lose_the_history(self):
+        self.used('good', 1); f = open(render.DONE, 'a'); f.write('{"what": \n[1]\n'); f.close(); self.used('later', 1); self.assertEqual([j['what'] for j in render.past()], ['good', 'later'])
+
+    def test_a_full_disk_does_not_change_how_a_job_ended(self):
+        with mock.patch('builtins.open', side_effect=OSError(28, 'No space left on device')), mock.patch.object(render, 'say') as say: render.note({'code': 0, 'until': 0}); say.assert_called_once()
+
+    def test_time_asleep_is_not_idle_time(self):
+        tree = render.Tree(os.getpid()); tree.idle(); tree.next -= 3600; tree.since -= 3600; self.assertLess(tree.idle(), 60)
+
+    def test_work_of_a_program_outside_the_queue_counts(self):
+        own = self.dir / 'outside.exe'; shutil.copy(Path(os.environ['SystemRoot']) / 'System32/ping.exe', own); p = subprocess.Popen([own, '-n', '60', '127.0.0.1'], stdout=subprocess.DEVNULL); self.addCleanup(p.wait); self.addCleanup(p.kill)
+        me = render.Tree(os.getpid(), helper='Outside'); self.assertEqual(me.helpers, [p.pid]); self.assertGreaterEqual(me.helped(), 0)
+        with mock.patch.object(me, 'helped', return_value=9e7): me.since -= 500; self.assertLess(me.idle(), 5)
+        code, out = self.changed('render.FROZEN = 3; render.Tree.helped = lambda t: __import__("time").time() * 1e7 if t.helper == "unity" else 0', '-n', 'asks Unity', '-m', '0.01', '--with', 'Unity.exe', sys.executable, '-c', 'import time; time.sleep(9)'); self.assertEqual(code, 0, out)
+
+    def test_the_most_memory_that_all_its_processes_had(self):
+        with mock.patch.object(render, 'card_users', side_effect=[render.collections.Counter({os.getpid(): n, -1: 9000}) for n in (100, 700, 300)]):
+            tree = render.Tree(os.getpid())
+            for _ in range(3): tree.next = 0; tree.idle()
+        self.assertEqual(tree.card, 700)
+
+    def test_the_real_counters_do_not_fail(self): self.assertIsInstance(render.card_users(), dict); self.assertIn('python', render.program(os.getpid()).casefold()); self.assertIsInstance(render.most_used(), str)
 
     def test_old_tickets_and_an_old_now_file(self):
         old = self.dir / f'{time.time_ns()}~1~x~old, job.ticket'; new = self.dir / f'{time.time_ns()}~2v2~x~new, job.ticket'
@@ -161,7 +214,7 @@ class Queue(unittest.TestCase):
         f = render.take(''); self.addCleanup(os.close, f); log = self.dir / 'log.txt'; log.write_text('x'); os.utime(log, (time.time() - 700,) * 2)
         render.now('').write_text(json.dumps({'project': 'p', 'what': 'w', 'since': time.time() - 700, 'takes': 60, 'log': str(log)}))
         job = render.running('gpu')[0]; self.assertAlmostEqual(job['quiet'], 700, delta=30); self.assertTrue(render.stuck(job))
-        self.assertFalse(render.stuck({**job, 'takes': None})); self.assertFalse(render.stuck({**job, 'takes': 300})); self.assertFalse(render.stuck({**job, 'hold': True}))
+        self.assertFalse(render.stuck({**job, 'takes': None})); self.assertFalse(render.stuck({**job, 'takes': 300})); self.assertFalse(render.stuck({**job, 'said': 300})); self.assertFalse(render.stuck({**job, 'hold': True}))
         render.note({'what': 'old', 'until': time.time() - 3 * 86400, 'code': 0}); render.note({'what': 'new', 'until': time.time(), 'code': 0}); self.assertEqual([j['what'] for j in render.today()], ['new'])
         (self.dir / f'{time.time_ns()}~2v2~x~a.ticket').write_text(''); render.now('').write_text(json.dumps({'project': 'p', 'what': 'w', 'since': time.time() - 700, 'takes': 800})); render.pause(10); self.assertAlmostEqual(render.starts('gpu')[0], 600, delta=5)
 
