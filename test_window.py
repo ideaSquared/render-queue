@@ -161,6 +161,14 @@ class Logic(Case):
     def test_estimate_never_looks_done(self):
         self.assertEqual(estimate({'since': time.time() - 9999, 'takes': 10}), .95); self.assertAlmostEqual(estimate({'since': time.time() - 30, 'takes': 60}), .5, 1); self.assertIsNone(estimate({'since': 0, 'takes': None}))
 
+    def test_a_job_that_runs_far_too_long_is_told_once(self):
+        self.run_job(takes=100, ran=700); self.wait(); w = self.window(); w.slow.clear(); (title, text), = w.late(); self.assertIn('Still running: Harbour film', title); self.assertIn('expected 1 min. 1 waiting', text); self.assertEqual(w.late(), [])
+
+    def test_the_window_makes_room_for_a_new_version(self):
+        w = self.window(); self.assertIsNone(w.again); (self.dir / 'window.new').touch()
+        with mock.patch.object(w, 'quit') as quit_: w.poll()
+        quit_.assert_called_once(); self.assertEqual(w.again, ['--hidden'])
+
     def test_day_sums(self):
         e = lambda p, took, code=0, **m: {'project': p, 'what': p, 'since': 1000, 'until': 1000 + took, 'code': code, **m}
         day = [e('a', 10, came=990), e('b', 100, 1, lane='gpu', came=900), e('a', 30, 130, stopped=True), e('c', 500, lane='cpu', came=600), e('d', 5, came=999)]

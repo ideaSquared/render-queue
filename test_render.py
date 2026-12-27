@@ -1,5 +1,5 @@
 """Runs render.py as people do, each test against its own empty queue, never the PC's real one."""
-import ctypes, json, os, shutil, subprocess, sys, tempfile, time, unittest
+import contextlib, ctypes, io, json, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 import render
@@ -91,6 +91,14 @@ class Queue(unittest.TestCase):
 
     def test_what_a_job_leaves_behind_ends_with_it(self):
         pid = self.dir / 'pid'; code, _ = self.command('-n', 'messy', sys.executable, '-c', self.LEAVES, str(pid), '1.5'); self.assertEqual(code, 0); self.assertTrue(self.held(pid)(0))
+
+    def test_the_next_job_ends_what_a_killed_queue_script_left(self):
+        pid = self.dir / 'pid'; p = self.start('--cpu', '-n', 'killed', sys.executable, '-c', self.LEAVES, str(pid), '60'); gone = self.held(pid); time.sleep(.3); p.kill(); p.wait()
+        code, out = self.command('-n', 'next', sys.executable, '-c', 'pass'); self.assertEqual(code, 0, out); self.assertTrue(gone(0), out); self.assertEqual(list(self.dir.glob('held*')), [])
+
+    def test_a_number_that_is_somebody_elses_now_is_left_alone(self):
+        p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); self.addCleanup(p.wait); self.addCleanup(p.kill)
+        render.held('').write_text(json.dumps({'at': 0, 'held': [[p.pid, 12345], [os.getpid(), 1]]})); render.sweep(''); self.assertIsNone(p.poll())
 
     def frozen(self, name, job, *args):
         """Runs a job in a queue that calls a job frozen after 3 seconds."""
@@ -217,6 +225,47 @@ class Queue(unittest.TestCase):
         self.assertFalse(render.stuck({**job, 'takes': None})); self.assertFalse(render.stuck({**job, 'takes': 300})); self.assertFalse(render.stuck({**job, 'said': 300})); self.assertFalse(render.stuck({**job, 'hold': True}))
         render.note({'what': 'old', 'until': time.time() - 3 * 86400, 'code': 0}); render.note({'what': 'new', 'until': time.time(), 'code': 0}); self.assertEqual([j['what'] for j in render.today()], ['new'])
         (self.dir / f'{time.time_ns()}~2v2~x~a.ticket').write_text(''); render.now('').write_text(json.dumps({'project': 'p', 'what': 'w', 'since': time.time() - 700, 'takes': 800})); render.pause(10); self.assertAlmostEqual(render.starts('gpu')[0], 600, delta=5)
+
+    def test_a_small_job_passes_one_that_waits_for_memory(self):
+        self.env['RENDER_SMI'] = self.smi('10, 3000'); self.used('big 1', 5000); self.used('small 1', 2000); self.used('long 1', 2000); lines = [json.loads(x) for x in render.DONE.read_text().splitlines()]
+        for j, took in zip(lines, (60, 60, 900)): j['since'] = j['until'] - took
+        render.DONE.write_text(''.join(json.dumps(j) + '\n' for j in lines)); job = (sys.executable, '-c', 'pass')
+        big = self.start('-n', 'big 1', *job); said = big.stdout.readline(); self.assertIn('needs about 4.9 GB', said, said and big.poll() is not None and big.stdout.read())
+        slow, new = self.start('-n', 'long 1', *job), self.start('-n', 'never seen', *job); self.until(lambda: len(render.tickets('gpu')) == 3)
+        code, out = self.command('-n', 'small 1', *job); self.assertEqual(code, 0, out); self.assertEqual([p.poll() for p in (big, slow, new)], [None] * 3)
+        self.smi('10, 6000'); [self.finish(p) for p in (big, slow, new)]; self.assertEqual(list(self.dir.glob('*ticket*')), [])
+
+    def test_a_late_job_is_told_but_goes_on(self):
+        job = {'project': 'p', 'what': 'w', 'since': time.time() - 700, 'takes': 100}
+        self.assertTrue(render.late(job)); self.assertFalse(render.late({**job, 'said': 300})); self.assertFalse(render.late({**job, 'hold': True})); self.assertFalse(render.late({**job, 'takes': None}))
+
+class Update(unittest.TestCase):
+    """With a small repo of its own in place of GitHub."""
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True); self.addCleanup(folder.cleanup); self.dir = Path(folder.name).resolve(); self.hub, self.live = self.dir / 'hub', self.dir / 'live'
+        patch = mock.patch.object(render, 'HERE', self.dir); patch.start(); self.addCleanup(patch.stop)
+        self.hub.mkdir(); self.git(self.hub, 'init', '-q', '-b', 'main'); self.push('print(1)', 'pass'); self.git(self.dir, 'clone', '-q', str(self.hub), str(self.live)); self.first = self.at()
+
+    def git(self, at, *a): return subprocess.run(['git', '-C', str(at), '-c', 'user.name=t', '-c', 'user.email=t@example.com', *a], check=True, capture_output=True, text=True).stdout.strip()
+    def at(self): return self.git(self.live, 'rev-parse', 'HEAD')
+    def push(self, code, test):
+        (self.hub / 'render.py').write_text(code); (self.hub / 'test_it.py').write_text(f'import unittest\nclass T(unittest.TestCase):\n    def test(self): {test}\n'); self.git(self.hub, 'add', '-A'); self.git(self.hub, 'commit', '-qm', 'x')
+    def update(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out): code = render.update(self.live)
+        self.assertEqual(self.git(self.live, 'worktree', 'list').count('\n'), 0); return code, out.getvalue()
+
+    def test_a_good_version_goes_live(self):
+        self.assertIn('newest', self.update()[1]); self.push('print(2)', 'pass'); code, out = self.update(); self.assertEqual(code, 0, out); self.assertNotEqual(self.at(), self.first); self.assertTrue((self.dir / 'window.new').exists())
+
+    def test_a_version_that_fails_its_tests_never_goes_live(self):
+        self.push('print(2)', 'self.fail("boom")'); code, out = self.update(); self.assertEqual(code, 1); self.assertIn('boom', out); self.assertEqual(self.at(), self.first); self.assertFalse((self.dir / 'window.new').exists())
+
+    def test_a_version_that_does_not_start_is_taken_back(self):
+        self.push('raise SystemExit("cannot read")', 'pass'); code, out = self.update(); self.assertEqual(code, 1); self.assertIn('cannot read', out); self.assertEqual(self.at(), self.first); self.assertEqual((self.live / 'render.py').read_text(), 'print(1)')
+
+    def test_changes_of_your_own_are_left_alone(self):
+        self.push('print(2)', 'pass'); (self.live / 'render.py').write_text('mine'); self.assertEqual(self.update()[0], 1); self.assertEqual((self.live / 'render.py').read_text(), 'mine')
 
 class Why(unittest.TestCase):
     WRAPPED = ['Traceback (most recent call last):', '  File "shorts.py", line 168, in render', "subprocess.CalledProcessError: Command '['ffmpeg', '-v', 'error']' returned non-zero exit status 4294967274."]

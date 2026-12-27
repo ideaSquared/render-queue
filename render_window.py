@@ -1,6 +1,6 @@
 """A small window that stays on top: what renders now and how far it is, who waits, and what is done. Open it with: python render.py window.
 Right-click a job to stop it, move it or take it out. It hides to an icon by the clock (render_tray.py), and can shrink to one thin strip."""
-import ctypes, json, msvcrt, os, queue, re, sys, time, tkinter as tk
+import ctypes, json, msvcrt, os, queue, re, subprocess, sys, time, tkinter as tk
 import render, render_tray
 from render import long
 BACK, CARD, TEXT, DIM, GO, BAD, WARN, TRACK, FAINT = '#14161c', '#1f232d', '#f2f3f5', '#8d94a3', '#4cc38a', '#ff6b6b', '#ffb454', '#333947', '#4a7d69'
@@ -28,7 +28,7 @@ class Window:
         self.w = tk.Tk(); self.w.withdraw(); self.w.title('Render queue'); self.w.configure(bg=BACK); self.w.resizable(False, False)
         self.c = tk.Canvas(self.w, width=WIDE, height=100, bg=BACK, highlightthickness=0); self.c.pack()
         self.first, self.hits, self.cache, self.menu, self.grip = {}, [], {}, None, None; self.today_view = False; self.whole = {}          # the lanes that show everybody who waits: how many rows down each is scrolled
-        self.started = time.time(); self.seen = {self.key(j) for j in render.past(50)}; self.since_busy = None; self.counted = []; self.unseen = None
+        self.started = time.time(); self.seen = {self.key(j) for j in render.past(50)}; self.since_busy = None; self.counted = []; self.unseen = None; self.slow = set(); self.again = None; self.new = self.touched('new')
         self.cfg = self.load(); self.mini = self.cfg['mini']; self.shown = self.touched()
         self.events = queue.Queue(); self.tray = render_tray.Tray(self.events) if tray else None
         self.c.bind('<Button-1>', self.press); self.c.bind('<B1-Motion>', self.drag); self.c.bind('<ButtonRelease-1>', self.release)
@@ -95,8 +95,8 @@ class Window:
         if self.tray: self.tray.close()
         self.w.destroy()
 
-    def touched(self):
-        try: return (render.HERE / 'window.show').stat().st_mtime_ns
+    def touched(self, what='show'):
+        try: return (render.HERE / f'window.{what}').stat().st_mtime_ns
         except OSError: return None
 
     def poll(self):
@@ -107,6 +107,7 @@ class Window:
             if e == 'open': self.show(); self.w.focus_force()
             elif e in ('pause', 'resume'): self.act(render.pause if e == 'pause' else render.resume)
         if (t := self.touched()) != self.shown: self.shown = t; self.show()
+        if self.touched('new') != self.new: self.again = ['--hidden'] if self.w.state() == 'withdrawn' else []; return self.quit()          # render.py update: the code below starts the new version
         self.w.after(200, self.poll)
 
     # what is there
@@ -138,9 +139,18 @@ class Window:
             out.append(('Render queue', 'Queue is empty' + (': ' + ', '.join(parts) if parts else '')))
         self.since_busy = None; self.counted = []; return out
 
+    def late(self):
+        """What to tell about jobs that run far too long, once for each."""
+        out = []
+        for lane, (jobs, waits) in self.lanes.items():
+            for j in jobs:
+                if render.late(j) and (j['since'], j['what']) not in self.slow:
+                    self.slow.add((j['since'], j['what'])); out.append((f"Still running: {j['what']}", f"{j['project']}: {long(time.time() - j['since'])}" + (f", expected {long(max(j.get('takes') or 0, j.get('said') or 0))}" if j.get('takes') else '') + (f'. {len(waits)} waiting behind it' if waits else '')))
+        return out
+
     def refresh(self):
         self.read(); run, waiting = self.counts()          # before the history: a job writes how it ended before it lets go
-        news = self.news(self.history('new', lambda: render.past(50)), run + waiting > 0, time.time())
+        news = self.news(self.history('new', lambda: render.past(50)), run + waiting > 0, time.time()) + self.late()
         if self.tray:
             for n in news: self.tray.notify(*n)
             jobs = [j for r, _ in self.lanes.values() for j in r]; more = f', {waiting} waiting' if waiting else ''
@@ -365,4 +375,5 @@ if __name__ == '__main__':
     render.HERE.mkdir(parents=True, exist_ok=True); only = open(render.HERE / 'window.lock', 'w')
     try: msvcrt.locking(only.fileno(), msvcrt.LK_NBLCK, 1)
     except OSError: (render.HERE / 'window.show').touch(); sys.exit()          # it is open already: ask that one to show itself
-    Window(tray=True, hidden='--hidden' in sys.argv).w.mainloop()
+    window = Window(tray=True, hidden='--hidden' in sys.argv); window.w.mainloop()
+    if window.again is not None: only.close(); subprocess.Popen([sys.executable, __file__, *window.again], creationflags=0x8 | 0x200, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
