@@ -76,6 +76,34 @@ class Queue(unittest.TestCase):
         j = self.done()['Long Shot']; self.assertEqual((j['code'], j['why'], j['stopped']), (130, 'Stopped with a command, from other', True))
         self.assertIsNone(render.known(self.dir.name, 'Long Shot')); self.assertNotIn('Failed', self.command('status')[1]); self.assertFalse((self.dir / 'stop.json').exists())
 
+    def held(self, pid_file):
+        """A handle on the process whose number a job wrote down, to see it end."""
+        self.until(lambda: pid_file.exists() and pid_file.read_text()); k = ctypes.windll.kernel32; k.OpenProcess.restype = ctypes.c_void_p
+        h = ctypes.c_void_p(k.OpenProcess(0x100000, False, int(pid_file.read_text()))); self.addCleanup(k.CloseHandle, h); return lambda ms: not h.value or k.WaitForSingleObject(h, ms) == 0          # no handle: it is gone already
+
+    LEAVES = 'import subprocess, sys, time; from pathlib import Path; p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); Path(sys.argv[1]).write_text(str(p.pid)); time.sleep(float(sys.argv[2]))'
+
+    def test_stop_works_from_a_venv(self):
+        """A venv's python.exe is only a starter, and what it starts leaves the Windows job."""
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', self.dir / 'venv'], check=True); python = str(self.dir / 'venv/Scripts/python.exe'); pid = self.dir / 'pid'
+        p = subprocess.Popen([python, RENDER, '-n', 'from a venv', python, '-c', self.LEAVES, str(pid), '60'], env=self.env, cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); self.addCleanup(p.stdout.close); self.addCleanup(p.kill)
+        gone = self.held(pid); self.assertFalse(gone(0)); self.assertEqual(self.command('stop', 'venv')[0], 0); self.finish(p); self.assertEqual(p.returncode, 130); self.assertTrue(gone(0), 'the turn was given back too early')
+
+    def test_what_a_job_leaves_behind_ends_with_it(self):
+        pid = self.dir / 'pid'; code, _ = self.command('-n', 'messy', sys.executable, '-c', self.LEAVES, str(pid), '1.5'); self.assertEqual(code, 0); self.assertTrue(self.held(pid)(0))
+
+    def frozen(self, name, job, *args):
+        """Runs a job in a queue that calls a job frozen after 3 seconds."""
+        p = subprocess.Popen([sys.executable, '-c', 'import sys, render; render.FROZEN = 3; sys.exit(render.main(sys.argv[1:]))', '-n', name, '-m', '0.01', sys.executable, '-c', job, *args], env={**self.env, 'PYTHONPATH': str(Path(RENDER).parent)}, cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(p.stdout.close); self.addCleanup(p.kill); out = self.finish(p); return p.returncode, out
+
+    def test_a_frozen_job_is_stopped(self):
+        pid = self.dir / 'pid'; code, out = self.frozen('ice', self.LEAVES, str(pid), '60'); self.assertEqual(code, 124, out); self.assertIn('Frozen', out); self.assertTrue(self.held(pid)(0))
+        j = self.done()['ice']; self.assertEqual(j['code'], 124); self.assertNotIn('stopped', j); self.assertIn('Frozen', self.command('status')[1])
+
+    def test_a_silent_job_that_works_is_left_alone(self): self.assertEqual(self.frozen('busy', 'import time; end = time.time() + 8\nwhile time.time() < end: pass')[0], 0)
+    def test_a_job_that_talks_is_left_alone(self): self.assertEqual(self.frozen('chatty', 'import time\nfor i in range(8): print(i, flush=True); time.sleep(1)')[0], 0)
+
     def test_the_window_stops_a_hold_and_an_old_stop_file_does_nothing(self):
         p = self.start('-n', 'filming', 'hold', '1'); job = self.until(lambda: render.running('gpu'))[0]
         self.assertTrue(job['stops']); self.assertIsNone(job['quiet'])
