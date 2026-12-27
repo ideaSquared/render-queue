@@ -38,5 +38,14 @@ python render.py priority harbour garden                         # these project
 A graphics card job also waits while something else, such as a game, is using the card (NVIDIA only: it asks `nvidia-smi`).
 "Move to the top" starts it anyway.
 
+### Stopped and frozen jobs
+
+- Stopping a job ends everything it started, and the next one waits until all of that is gone. What a job leaves running when it
+  finishes is ended too.
+- A job is frozen when it says nothing for 10 minutes (or three times as long as it usually takes, if that is longer; 20 minutes
+  if nobody knows) and uses next to no processor time in that time. The queue stops it, and it ends with exit code 124.
+- A command that only waits for a program outside the queue, such as an open Unity Editor, looks the same. Give it an honest `-m`,
+  or let it print something now and then.
+
 The queue's state, history and logs are in `~/.claude/tools/render-queue`, not in this repo. Every copy of the script on a PC
 shares them, so there is one queue. `RENDER_QUEUE_DIR` uses another folder, which is a separate queue: use it for tests.

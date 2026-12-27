@@ -20,7 +20,8 @@ Two lanes. Graphics card (Blender, video encodes, Unity): one at a time, two at 
 A graphics card job (not a hold) also waits while something else is using the card.
 Projects with priority go first; what runs is not stopped for them. Within the same priority, short jobs may go first: the order is the time of arrival plus the time the job takes, counted as 10 minutes at most. All jobs run below normal priority, so that the PC stays quick for its user.
 For a progress bar, the command writes "done total what" (such as "37 120 shot 3") over the file named in the environment variable RENDER_PROGRESS.
-If this script is stopped or crashes, its job stops too and the next one starts. Inside a turn it runs commands of the same lane straight away."""
+A job that is frozen (it says nothing and does no work, for 10 minutes or three times as long as it takes) is stopped and ends with exit code 124: find out why before you start it again.
+If this script is stopped or crashes, its job stops too and the next one starts. Whatever a job leaves running is ended with it. Inside a turn it runs commands of the same lane straight away."""
 import collections, ctypes, json, msvcrt, os, re, shutil, statistics, subprocess, sys, threading, time
 from ctypes import wintypes
 from pathlib import Path
@@ -31,6 +32,7 @@ LANES = {'gpu': ('',), 'cpu': ('-cpu1', '-cpu2')}          # the places in each 
 ROOM = 8          # GB of memory that must be free for a second job in the cpu lane
 GUESS, MOST = 180, 600          # seconds: for a job nobody knows anything about, and the most that counts against a long one
 LOAD, SPARE = 60, 1024          # the card is in use by something else from this % of load, or with less than this many MB free
+FROZEN = 600          # seconds without a word before a job may be stuck. If it did no work in that time either, it is stopped
 AGAIN = ' Do not start it again unless the user asks.'
 
 def lock(place): return HERE / f'lock{place}'
@@ -141,8 +143,8 @@ def asked(place, since):
     except (OSError, ValueError, KeyError, TypeError): return None
 
 def stuck(job):
-    """It has been quiet for suspiciously long. Only a warning."""
-    return not job.get('hold') and job.get('quiet') is not None and job['quiet'] > (max(600, 3 * job['takes']) if job.get('takes') else 1200)
+    """It has been quiet for suspiciously long. It may still be working: see Tree.idle."""
+    return not job.get('hold') and job.get('quiet') is not None and job['quiet'] > (max(FROZEN, 3 * job['takes']) if job.get('takes') else 2 * FROZEN)
 
 def card_busy():
     """Whether a waiting job just found the graphics card in use by something else."""
@@ -206,9 +208,58 @@ def why(lines, code):
     if code in (130, 137, 143, 3840, 0xC000013A): return 'Stopped from outside (by hand, or a time limit)'
     return f'No error message, only exit code {code}.' + (f' The last thing it said: {lines[-1][:250]}' if lines else ' It said nothing')
 
-def run(cmd, log, env, check):
-    """Runs it and passes on all it says, which is also kept in the log. Calls check twice a second meanwhile. Gives back its exit code and last lines."""
-    last = collections.deque(maxlen=200); p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+class Tree:
+    """A process and all that it started, directly or not. A Windows job alone misses some: what a venv's python starts leaves every job it is in.
+    Each is held by a handle, so that Windows cannot give its number to another process."""
+    def __init__(self, pid, job=None):
+        k = self.k = ctypes.WinDLL('kernel32'); k.OpenProcess.restype = k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE; k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        for f in (k.Process32FirstW, k.Process32NextW, k.GetProcessTimes, k.TerminateProcess, k.WaitForSingleObject, k.CloseHandle, k.AssignProcessToJobObject): f.argtypes = None
+        self.job, self.held, self.work, self.since, self.next = job, {}, 0, time.monotonic(), 0; self.hold(pid); self.find()
+
+    def hold(self, pid):
+        if h := self.k.OpenProcess(0x101501, False, pid):          # wait, look, end, put in a job
+            self.held[pid] = wintypes.HANDLE(h)
+            if self.job: self.k.AssignProcessToJobObject(wintypes.HANDLE(self.job), self.held[pid])          # if this script is killed, so is this one. Not all can be
+        return bool(h)
+
+    def times(self, pid):
+        """When it started, and the processor time it used, in units of 100 ns."""
+        t = [ctypes.c_uint64() for _ in range(4)]; self.k.GetProcessTimes(self.held[pid], *map(ctypes.byref, t)); return t[0].value, t[2].value + t[3].value
+
+    def find(self):
+        """Looks for new ones."""
+        class Entry(ctypes.Structure): _fields_ = [('size', wintypes.DWORD), ('a', wintypes.DWORD), ('pid', wintypes.DWORD), ('b', ctypes.c_size_t), ('c', wintypes.DWORD * 2), ('parent', wintypes.DWORD), ('d', wintypes.LONG), ('e', wintypes.DWORD), ('name', wintypes.WCHAR * 260)]
+        e = Entry(); e.size = ctypes.sizeof(e); shot = wintypes.HANDLE(self.k.CreateToolhelp32Snapshot(2, 0)); all_, more = [], self.k.Process32FirstW(shot, ctypes.byref(e))
+        while more: all_.append((e.pid, e.parent)); more = self.k.Process32NextW(shot, ctypes.byref(e))
+        self.k.CloseHandle(shot); new = True
+        while new:
+            new = False
+            for pid, parent in all_:
+                if parent in self.held and pid not in self.held and pid != os.getpid() and self.hold(pid):
+                    if self.times(pid)[0] < self.times(parent)[0]: self.k.CloseHandle(self.held.pop(pid))          # older than its parent: that number was somebody else's before
+                    else: new = True
+
+    def idle(self):
+        """Seconds in which all of them together did next to nothing: less than a second of processor time. Looks every 2.5 seconds, because a look takes 25 ms."""
+        if time.monotonic() < self.next: return time.monotonic() - self.since
+        self.next = time.monotonic() + 2.5; self.find(); work = sum(self.times(p)[1] for p in self.held) / 1e7
+        if work - self.work > 1: self.work, self.since = work, time.monotonic()
+        return time.monotonic() - self.since
+
+    def alive(self): return [p for p, h in self.held.items() if self.k.WaitForSingleObject(h, 0)]
+
+    def end(self, wait=15):
+        """Ends them all, and gives back those that are still there after so many seconds."""
+        over = time.monotonic() + wait
+        while True:
+            self.find(); left = self.alive()
+            if not left or time.monotonic() > over: return left
+            for p in left: self.k.TerminateProcess(self.held[p], 1)
+            time.sleep(.1)
+
+def run(cmd, log, env, check, job=None):
+    """Runs it and passes on all it says, which is also kept in the log. Calls check with its Tree twice a second meanwhile. Gives back its exit code and last lines."""
+    last = collections.deque(maxlen=200); p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0); tree = Tree(p.pid, job)
     with open(log, 'wb', buffering=0) as f:
         def follow(pipe, out):
             half = b''
@@ -218,8 +269,8 @@ def run(cmd, log, env, check):
         both = [threading.Thread(target=follow, args=a, daemon=True) for a in ((p.stdout, sys.stdout.buffer), (p.stderr, sys.stderr.buffer))]; [t.start() for t in both]
         while True:
             try: code = p.wait(.5); break
-            except subprocess.TimeoutExpired: check()
-        [t.join(5) for t in both]
+            except subprocess.TimeoutExpired: check(tree)
+        tree.end(); [t.join(5) for t in both]
     return code, [x.decode('utf8', 'replace') for x in last]
 
 def status():
@@ -241,6 +292,7 @@ def die_together():
     job, limits = k.CreateJobObjectW(None, None), Limits(); limits.basic.flags = 0x2000          # kill on close
     if not (k.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)) and k.AssignProcessToJobObject(job, k.GetCurrentProcess())): raise ctypes.WinError(ctypes.get_last_error())
     k.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]; k.SetPriorityClass(k.GetCurrentProcess(), 0x4000)          # what it starts gets the same
+    return job
 
 def memory():
     """GB of memory that are free."""
@@ -266,8 +318,15 @@ def waiting(lane):
     if lane == 'gpu' and not jobs and card_busy(): return 'The graphics card is in use by something else'
     return 'Running now: ' + ('; '.join(f"{j['project']}: {j['what']}" for j in jobs) or 'nothing, somebody else is next')
 
-def end(job, place, by):
-    """It was asked to stop. Ending this process ends all that the job started (die_together)."""
+def halt(job, tree):
+    """It is frozen: nobody else gets a turn until it is gone."""
+    left = tree.end(); why = f"Frozen: it said nothing for {long(job['quiet'])} and did no work, so the queue stopped it" + (f'. {len(left)} of its processes cannot be ended' if left else '')
+    note({**{k: v for k, v in job.items() if k not in ('quiet', 'place')}, 'until': time.time(), 'code': 124, 'why': why})
+    print(f'render.py: {why}. Find out why before you start it again. A full graphics card can do this.', flush=True); os._exit(124)
+
+def end(job, place, by, tree=None):
+    """It was asked to stop. The turn is given back when all that the job started is gone."""
+    if tree and (left := tree.end()): print(f'render.py: {len(left)} of its processes cannot be ended: {left}', flush=True)
     if not job.get('hold'): note({**job, 'until': time.time(), 'code': 130, 'why': f'Stopped with a command, from {by}' if by else 'Stopped by you', 'stopped': True})
     drop(HERE / f'stop{place}.json')
     print('render.py: ' + (f'this job was stopped with a command, from {by}.' if by else 'the user stopped this job in the queue window.') + AGAIN, flush=True); os._exit(130)
@@ -314,7 +373,7 @@ def main(args):
         if os.environ.get('RENDER_TURN') in ('1', 'gpu', lane): return subprocess.call([exe, *args[1:]])          # a turn on the graphics card is good for both
     project = folder()
     what = (label or ' '.join(a if a.startswith('-') else re.split(r'[\\/]', a)[-1] for a in args[2 if hold else 0:]))[:150]          # without a name: the command, without its folders
-    takes = round(hold * 60) if hold else known(project, what) or takes; die_together()          # how long it really took says more than what somebody thinks
+    takes = round(hold * 60) if hold else known(project, what) or takes; group = die_together()          # how long it really took says more than what somebody thinks
     for m in (*HERE.glob('*ticket.first'), *HERE.glob('*ticket.remove')):
         if not m.with_name(m.stem).exists(): drop(m)          # left by a job that is gone
     came = time.time_ns(); ticket = HERE / (f"{came}~{os.getpid()}v2~{takes or 'x'}~" + clean(f'{project}, {what}')[:120] + ('.ticket' if lane == 'gpu' else '.cputicket'))
@@ -331,14 +390,15 @@ def main(args):
     place, _ = got; lost(place); progress(place).unlink(missing_ok=True); drop(HERE / f'stop{place}.json'); LOGS.mkdir(exist_ok=True); log = LOGS / f"{time.strftime('%Y-%m-%d %H.%M.%S')}{place}.txt"
     job = {'project': project, 'what': what, 'since': time.time(), 'came': came / 1e9, 'lane': lane, 'takes': takes, 'stops': True, **({'hold': True} if hold else {'log': str(log)})}; now(place).write_text(json.dumps(job), encoding='utf8'); os.close(mine); unmark(ticket)
     del job['stops']          # only what still runs can be stopped
-    def check():
-        if a := asked(place, job['since']): end(job, place, a.get('by'))
+    def check(tree=None):
+        if a := asked(place, job['since']): end(job, place, a.get('by'), tree)
+        if tree and tree.idle() > FROZEN and stuck(j := {**job, 'quiet': quiet(job, place)}): halt(j, tree)
     print('render.py: my turn', flush=True)
     if hold:
         over = time.monotonic() + hold * 60
         while (left := over - time.monotonic()) > 0: check(); time.sleep(min(.5, left))
         print('render.py: the time is up, the turn is given back'); return 0
-    code, lines = run([exe, *args[1:]], log, {**os.environ, 'RENDER_TURN': lane, 'RENDER_PROGRESS': str(progress(place))}, check)
+    code, lines = run([exe, *args[1:]], log, {**os.environ, 'RENDER_TURN': lane, 'RENDER_PROGRESS': str(progress(place))}, check, group)
     note({**job, 'until': time.time(), 'code': code, **({'why': why(lines, code)} if code else {})}); return code
 
 if __name__ == '__main__': sys.exit(main(sys.argv[1:]))
