@@ -113,6 +113,17 @@ class Queue(unittest.TestCase):
         j = self.done()['ice']; self.assertEqual(j['code'], 124); self.assertNotIn('stopped', j); self.assertIn('Frozen', self.command('status')[1]); self.assertIn('had 2.0 GB of memory free', j['why'])
 
     def test_a_silent_job_that_works_is_left_alone(self): self.assertEqual(self.frozen('busy', 'import time; end = time.time() + 8\nwhile time.time() < end: pass')[0], 0)
+    def test_a_silent_job_that_works_for_far_too_long_is_stopped(self):
+        code, out = self.changed('render.SPINS = 3', '-n', 'circles', sys.executable, '-c', 'import time; end = time.time() + 30\nwhile time.time() < end: pass'); self.assertEqual(code, 124, out); self.assertIn('kept the processor busy', self.done()['circles']['why'])
+
+    def test_when_a_silent_job_goes_round_in_circles(self):
+        job = {'quiet': 4000}; self.assertTrue(render.spins(job)); self.assertFalse(render.spins(job, slept=1000))
+        for more in ({'takes': 500}, {'said': 500}, {'hold': True}, {'quiet': None}): self.assertFalse(render.spins({**job, **more}), more)
+
+    def test_python_with_nothing_to_read_ends(self):
+        self.env.pop('PYTHON_BASIC_REPL', None); p = subprocess.Popen([sys.executable, RENDER, '-n', 'empty', sys.executable, '-'], env=self.env, cwd=self.dir, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); self.addCleanup(p.kill)
+        self.assertEqual(p.wait(20), 0)
+
     def test_a_job_that_talks_is_left_alone(self): self.assertEqual(self.frozen('chatty', 'import time\nfor i in range(8): print(i, flush=True); time.sleep(1)')[0], 0)
 
     def test_the_window_stops_a_hold_and_an_old_stop_file_does_nothing(self):
@@ -192,7 +203,7 @@ class Queue(unittest.TestCase):
         with mock.patch('builtins.open', side_effect=OSError(28, 'No space left on device')), mock.patch.object(render, 'say') as say: render.note({'code': 0, 'until': 0}); say.assert_called_once()
 
     def test_time_asleep_is_not_idle_time(self):
-        tree = render.Tree(os.getpid()); tree.idle(); tree.next -= 3600; tree.since -= 3600; self.assertLess(tree.idle(), 60)
+        tree = render.Tree(os.getpid()); tree.idle(); tree.next -= 3600; tree.since -= 3600; self.assertLess(tree.idle(), 60); self.assertGreater(tree.slept, 3500)
 
     def test_work_of_a_program_outside_the_queue_counts(self):
         own = self.dir / 'outside.exe'; shutil.copy(Path(os.environ['SystemRoot']) / 'System32/ping.exe', own); p = subprocess.Popen([own, '-n', '60', '127.0.0.1'], stdout=subprocess.DEVNULL); self.addCleanup(p.wait); self.addCleanup(p.kill)

@@ -66,8 +66,10 @@ starts again by itself.
   `--with Unity`: then what Unity does counts as its work. An honest `-m`, or some output now and then, helps too.
 - If `render.py` itself is killed, its job ends with it. What survives that is ended before the next job starts,
   unless it began in the last tenths of a second.
+- A job that keeps the processor busy but says nothing for an hour (or ten times as long as it usually takes or as `-m` says, if that is
+  longer) is stopped too, also with exit code 124: it probably goes round in circles. This does not go for `--with`.
 - Time that the PC slept does not count.
-- A job that works but takes three times as long as expected, and at least 10 minutes, is not stopped. The window tells you once.
+- A job that works but takes three times as long as expected, and at least 10 minutes, is not stopped while it still says something now and then. The window tells you once.
 
 The queue's state, history and logs are in `~/.claude/tools/render-queue`, not in this repo. Every copy of the script on a PC
 shares them, so there is one queue. `RENDER_QUEUE_DIR` uses another folder, which is a separate queue: use it for tests.
