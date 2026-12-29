@@ -23,6 +23,7 @@ A graphics card job (not a hold) also waits while something else is using the ca
 Projects with priority go first; what runs is not stopped for them. Within the same priority, short jobs may go first: the order is the time of arrival plus the time the job takes, counted as 10 minutes at most. All jobs run below normal priority, so that the PC stays quick for its user.
 For a progress bar, the command writes "done total what" (such as "37 120 shot 3") over the file named in the environment variable RENDER_PROGRESS.
 A job that is frozen (it says nothing and does no work, for 10 minutes or three times as long as it takes or as -m says) is stopped and ends with exit code 124: find out why before you start it again.
+No turn is longer than an hour: a job that still runs then is stopped, also with exit code 124, and -m or hold with more than 60 minutes is refused. Split long work into short jobs.
 If this script is stopped or crashes, its job stops too and the next one starts. Whatever a job leaves running is ended with it. Inside a turn it runs commands of the same lane straight away."""
 import collections, ctypes, functools, json, msvcrt, os, re, shutil, statistics, subprocess, sys, tempfile, threading, time
 from ctypes import wintypes
@@ -37,6 +38,7 @@ LOAD, SPARE = 60, 1024          # the card is in use by something else from this
 ANSWER, HUNG = 10, (0, -1)          # seconds that nvidia-smi gets, and what card() says if it needs more
 PATIENCE = 300          # seconds that a job waits for the graphics memory it used before. Then it tries with what there is
 FROZEN = 600          # seconds without a word before a job may be stuck. If it did no work in that time either, it is stopped
+LONGEST = 3600          # seconds that a turn may take. A job that still runs then is stopped, whatever it does
 MEMORY = 'of memory free'
 BUSY = 'The graphics card is in use by something else'
 SHORT = 180          # seconds: a job that takes no longer may pass one that waits for graphics memory
@@ -294,7 +296,7 @@ class Tree:
         self.helper = helper and helper.casefold().removesuffix('.exe')          # a program outside the queue that does its work
         k = self.k = ctypes.WinDLL('kernel32'); k.OpenProcess.restype = k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE; k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         for f in (k.Process32FirstW, k.Process32NextW, k.GetProcessTimes, k.TerminateProcess, k.WaitForSingleObject, k.CloseHandle, k.AssignProcessToJobObject): f.argtypes = None
-        self.job, self.held, self.work, self.since, self.next, self.card = job, {}, 0, time.monotonic(), 0, 0
+        self.job, self.held, self.work, self.since, self.next, self.card, self.slept = job, {}, 0, time.monotonic(), 0, 0, 0
         if pid: self.hold(pid)
         self.find()
 
@@ -337,7 +339,7 @@ class Tree:
     def idle(self):
         """Seconds in which all of them together did next to nothing: less than a second of processor time. Looks every second, because a look takes 25 ms, and more often at first: a process that a venv's python starts is on its own until we have seen it."""
         if time.monotonic() < self.next: return time.monotonic() - self.since
-        if self.next and (gap := time.monotonic() - self.next) > 30: self.since += gap          # the PC slept: that is not the job's fault
+        if self.next and (gap := time.monotonic() - self.next) > 30: self.since += gap; self.slept += gap          # the PC slept: that is not the job's fault
         self.next = time.monotonic() + self.pause(); self.find(); work = (sum(self.times(p)[1] for p in self.held) + self.helped()) / 1e7
         users = card_users(); self.card = max(self.card, sum(users[p] for p in self.held))          # the most graphics memory it had, in MB
         if abs(work - self.work) > 1: self.work, self.since = work, time.monotonic()
@@ -443,10 +445,10 @@ def waiting(lane):
     if lane == 'gpu' and not jobs and (busy := card_busy()): return busy
     return 'Running now: ' + ('; '.join(f"{j['project']}: {j['what']}" for j in jobs) or 'nothing, somebody else is next')
 
-def halt(job, tree):
-    """It is frozen: nobody else gets a turn until it is gone."""
+def halt(job, tree, what):
+    """It is frozen or takes too long: nobody else gets a turn until it is gone."""
     full = f'. The graphics card had {gb(a[1])} of memory free' + most_used() if job['lane'] == 'gpu' and (a := card()) and a != HUNG else '. The graphics card does not answer' if job['lane'] == 'gpu' and a else ''          # before it is gone
-    left = tree.end(); why = f"Frozen: it said nothing for {long(job['quiet'])} and did no work, so the queue stopped it{full}" + (f'. {len(left)} of its processes cannot be ended' if left else '')
+    left = tree.end(); why = f"{what}, so the queue stopped it{full}" + (f'. {len(left)} of its processes cannot be ended' if left else '')
     note({**{k: v for k, v in job.items() if k not in ('quiet', 'place')}, 'until': time.time(), 'code': 124, 'why': why})
     say(f'render.py: {why}. Find out why before you start it again. A full graphics card can do this.'); os._exit(124)
 
@@ -522,6 +524,7 @@ def main(args):
         else: takes, args = round(float(args[1]) * 60), args[2:]
     if not args: print('render.py: which command?', file=sys.stderr); return 2
     hold = float(args[1]) if args[0] == 'hold' else 0
+    if max(takes or 0, hold * 60) > LONGEST: print(f'render.py: no turn is longer than {long(LONGEST)}. Split the work into short jobs', file=sys.stderr); return 2
     if not hold:
         exe = shutil.which(args[0])
         if not exe: print(f'render.py: cannot find {args[0]}', file=sys.stderr); return 127
@@ -557,13 +560,15 @@ def main(args):
         if a := asked(place, job['since']): end(job, place, a.get('by'), tree)
         idle = tree.idle() if tree else 0
         if tree and free and free != HUNG: job['card'] = min(tree.card, free[1])          # it went well with this much free, so it never needs more
-        if idle > FROZEN and stuck(j := {**job, 'quiet': quiet(job, place)}): halt(j, tree)
+        if idle > FROZEN and stuck(j := {**job, 'quiet': quiet(job, place)}): halt(j, tree, f"Frozen: it said nothing for {long(j['quiet'])} and did no work")
+        if tree and time.time() - job['since'] - tree.slept > LONGEST: halt(job, tree, f'Too long: it still ran after {long(LONGEST)}')
     print('render.py: my turn', flush=True)
     if hold:
         over = time.monotonic() + hold * 60
         while (left := over - time.monotonic()) > 0: check(); time.sleep(min(.5, left))
         print('render.py: the time is up, the turn is given back'); return 0
-    code, lines = run([exe, *args[1:]], log, {**os.environ, 'RENDER_TURN': lane, 'RENDER_PROGRESS': str(progress(place))}, check, group, helper, held(place))
+    # PYTHON_BASIC_REPL: without it, "python -" with nothing to read keeps a core busy for ever (Python 3.13 on Windows)
+    code, lines = run([exe, *args[1:]], log, {'PYTHON_BASIC_REPL': '1', **os.environ, 'RENDER_TURN': lane, 'RENDER_PROGRESS': str(progress(place))}, check, group, helper, held(place))
     note({**job, 'until': time.time(), 'code': code, **({'why': why(lines, code)} if code else {})}); return code
 
 if __name__ == '__main__': sys.exit(main(sys.argv[1:]))
