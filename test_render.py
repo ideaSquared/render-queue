@@ -113,12 +113,12 @@ class Queue(unittest.TestCase):
         j = self.done()['ice']; self.assertEqual(j['code'], 124); self.assertNotIn('stopped', j); self.assertIn('Frozen', self.command('status')[1]); self.assertIn('had 2.0 GB of memory free', j['why'])
 
     def test_a_silent_job_that_works_is_left_alone(self): self.assertEqual(self.frozen('busy', 'import time; end = time.time() + 8\nwhile time.time() < end: pass')[0], 0)
-    def test_a_silent_job_that_works_for_far_too_long_is_stopped(self):
-        code, out = self.changed('render.SPINS = 3', '-n', 'circles', sys.executable, '-c', 'import time; end = time.time() + 30\nwhile time.time() < end: pass'); self.assertEqual(code, 124, out); self.assertIn('kept the processor busy', self.done()['circles']['why'])
+    def test_a_job_that_takes_too_long_is_stopped_even_if_it_works_and_talks(self):
+        code, out = self.changed('render.LONGEST = 3', '-n', 'circles', sys.executable, '-c', 'import time; end = time.time() + 30\nwhile time.time() < end: print(1, flush=True); time.sleep(.1)'); self.assertEqual(code, 124, out); self.assertIn('Too long', self.done()['circles']['why'])
 
-    def test_when_a_silent_job_goes_round_in_circles(self):
-        job = {'quiet': 4000}; self.assertTrue(render.spins(job)); self.assertFalse(render.spins(job, slept=1000))
-        for more in ({'takes': 500}, {'said': 500}, {'hold': True}, {'quiet': None}): self.assertFalse(render.spins({**job, **more}), more)
+    def test_nobody_can_ask_for_more_than_an_hour(self):
+        for args in (('-m', '61', sys.executable, '-c', 'pass'), ('hold', '61')): code, out = self.command(*args); self.assertEqual(code, 2, out); self.assertIn('Split the work', out)
+        self.assertEqual(render.past(), [])
 
     def test_python_with_nothing_to_read_ends(self):
         self.env.pop('PYTHON_BASIC_REPL', None); p = subprocess.Popen([sys.executable, RENDER, '-n', 'empty', sys.executable, '-'], env=self.env, cwd=self.dir, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); self.addCleanup(p.kill)
