@@ -159,6 +159,15 @@ class Queue(unittest.TestCase):
         render.move_first(next(self.dir.glob('*films*'))); self.assertEqual(order()[0], 'films, a')          # the user's own hand counts for more
         self.assertIn('no project has priority', self.command('priority', 'none')[1]); self.assertEqual(order()[1:], ['garden, b', 'harbour side, d', 'harbour, c'])
 
+    def test_a_project_that_goes_last_is_passed_by_whatever_comes_later(self):
+        now = time.time_ns()
+        for i, name in enumerate(('sketches, a', 'sketches, b', 'films, c', 'harbour, d')): (self.dir / f'{now + i * 10 ** 12}~{i}v2~10~{name}.ticket').touch()          # each a quarter of an hour after the one before
+        def order(): return [t[2] for t in render.tickets('gpu')]
+        self.assertEqual(order(), ['sketches, a', 'sketches, b', 'films, c', 'harbour, d'])
+        self.assertIn('goes last: Sketches', self.command('last', 'Sketches')[1]); self.command('priority', 'harbour'); self.assertEqual(order(), ['harbour, d', 'films, c', 'sketches, a', 'sketches, b'])
+        render.move_first(next(self.dir.glob('*sketches, b*'))); self.assertEqual(order()[0], 'sketches, b')
+        self.assertIn('no project goes last', self.command('last', 'none')[1]); self.assertEqual(order(), ['sketches, b', 'harbour, d', 'sketches, a', 'films, c'])
+
     def test_a_busy_card_holds_a_job_unless_it_is_moved_to_the_top(self):
         self.env['RENDER_SMI'] = self.smi('90, 8000'); p = self.start('-n', 'card job', sys.executable, '-c', 'pass')
         self.assertIn('in use by something else', p.stdout.readline()); self.assertTrue(render.card_busy()); self.assertEqual(render.running('gpu'), [])

@@ -12,6 +12,7 @@
     python render.py remove harbour shot 3              take a waiting job out of the queue
     python render.py update                             the newest version, live only if its tests pass here first
     python render.py priority harbour garden            these projects go before all others, harbour first. Without names: shows them. "none" clears it
+    python render.py last harbour                       this project goes after all others, whenever they come. Without names: shows them. "none" clears it
 
 The user can do the same in the window. Stop or remove another project's job only when the user asks for it.
 A job that was stopped or removed ends with exit code 130: do not start it again unless the user asks.
@@ -93,20 +94,20 @@ def moved(ticket):
     try: return mark(ticket, 'first').stat().st_mtime_ns
     except OSError: return 0
 
-def priority():
-    """The projects that go before all others, the most important one first."""
-    try: return json.loads((HERE / 'priority.json').read_text(encoding='utf8'))
+def priority(which='priority'):
+    """The projects that go before all others, the most important one first. which='last': those that go after all others."""
+    try: return json.loads((HERE / f'{which}.json').read_text(encoding='utf8'))
     except (OSError, ValueError): return []
 
 def tickets(lane):
     """Who waits, the next one first: [(when it came, seconds it takes or None, name, file)]"""
-    out, ahead = [], [clean(p).casefold() + ', ' for p in priority()]
+    out, ahead, behind = [], *([clean(p).casefold() + ', ' for p in priority(which)] for which in ('priority', 'last'))
     for f in HERE.glob('*.ticket' if lane == 'gpu' else '*.cputicket'):
         if mark(f, 'remove').exists(): continue
         came, _, *rest = f.stem.split('~'); came = int(came) / 1e9
         if len(rest) == 1: out.append((0, came, None, rest[0], f)); continue          # from before there were lanes: strictly first come, first served
         takes = int(rest[0]) if rest[0].isdigit() else None; out.append((came + min(MOST, GUESS if takes is None else takes), came, takes, rest[1], f))
-    def rank(name): return next((i for i, p in enumerate(ahead) if name.casefold().startswith(p)), len(ahead))
+    def rank(name): return next((i for i, p in enumerate(ahead) if name.casefold().startswith(p)), len(ahead) + name.casefold().startswith(tuple(behind)))
     return [x[1:] for x in sorted(out, key=lambda x: (-moved(x[4]), rank(x[3]), x[0], x[1], x[4].name))]
 
 def take(place):
@@ -512,9 +513,10 @@ def main(args):
     if args == ['resume']: resume(); print('render.py: resumed'); return 0
     if args == ['update']: return update(Path(__file__).resolve().parent)
     if args == ['window']: (HERE / 'window.show').touch(); subprocess.Popen([shutil.which('pythonw'), str(Path(__file__).with_name('render_window.py'))], creationflags=0x8 | 0x200, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); return 0
-    if args[0] == 'priority':
-        if args[1:]: part = HERE / 'priority.part'; part.write_text(json.dumps([] if args[1:] == ['none'] else args[1:]), encoding='utf8'); part.replace(HERE / 'priority.json')          # never seen half written
-        print('render.py: ' + (f"goes first: {', '.join(priority())}" if priority() else 'no project has priority')); return 0
+    if args[0] in ('priority', 'last'):
+        if args[1:]: part = HERE / f'{args[0]}.part'; part.write_text(json.dumps([] if args[1:] == ['none'] else args[1:]), encoding='utf8'); part.replace(HERE / f'{args[0]}.json')          # never seen half written
+        names, (goes, none) = ', '.join(priority(args[0])), {'priority': ('first', 'no project has priority'), 'last': ('last', 'no project goes last')}[args[0]]
+        print('render.py: ' + (f'goes {goes}: {names}' if names else none)); return 0
     if args[0] in ('stop', 'first', 'remove'): return tell(args[0], args[1:])
     label, takes, lane, helper = None, None, 'gpu', None
     while args and args[0] in ('-n', '-m', '--cpu', '--with'):
