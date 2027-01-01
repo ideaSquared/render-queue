@@ -23,6 +23,7 @@ python render.py first harbour shot 3                            # move a waitin
 python render.py remove harbour shot 3                           # take a waiting job out
 python render.py update                                          # the newest version, if its tests pass here
 python render.py priority harbour garden                         # these projects go before all others ("none" clears it)
+python render.py last harbour                                    # this project goes after all others, whenever they come ("none" clears it)
 ```
 
 `python render.py --help` explains the rest.
