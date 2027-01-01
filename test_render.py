@@ -296,6 +296,12 @@ class Why(unittest.TestCase):
 
     def test_another_tools_last_error(self): self.assertEqual(why(['Working', 'Error: no such scene', 'Bye'] + self.WRAPPED, 1), 'ffmpeg: Error: no such scene')
     def test_a_tool_that_gave_no_reason(self): self.assertEqual(why(self.WRAPPED, 1), 'ffmpeg failed (returned non-zero exit status 4294967274.) and gave no reason')
+    def test_an_unreal_build_that_never_started(self):
+        said = ['UHT compiled-in object format Default', 'Unable to build while Live Coding is active. Exit the editor and game', '', 'Result: Failed (OtherCompilationError)', 'Trace written to file Trace.uba with size 9.9kb']
+        self.assertEqual(why(said, 6), 'Unreal build: Unable to build while Live Coding is active. Exit the editor and game')
+    def test_an_unreal_build_tells_its_first_compiler_error(self):
+        said = ['[1/3] Compile [x64] Boat.cpp', r"C:\Games\Harbour\Source\Boat.cpp(12): error C2065: 'Sail': undeclared identifier", r"C:\Games\Harbour\Source\Boat.cpp(14): error C2143: syntax error: missing ';'", 'Total time in Parallel executor: 4.20 seconds', 'Result: Failed (OtherCompilationError)', 'Total execution time: 6.10 seconds']
+        self.assertEqual(why(said, 6), "Unreal build: Boat.cpp(12): error C2065: 'Sail': undeclared identifier")
     def test_silence(self): self.assertIn('stopped from outside', why([], 1))
     def test_an_ordinary_error_is_unchanged(self): self.assertEqual(why(['Traceback (most recent call last):', 'ValueError: bad size'], 1), 'ValueError: bad size')
 

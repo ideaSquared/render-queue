@@ -276,6 +276,9 @@ def lost(place):
 def why(lines, code):
     """The line that says what went wrong: the last one that looks like an error, or else the last one."""
     lines = [re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', x).strip() for x in lines]; lines = [x for x in lines if x]
+    if ends := [i for i, x in enumerate(lines) if x.startswith('Result: Failed (')]:          # an Unreal build: the reason comes before this line. The first compiler error leads to the others
+        said = lines[:ends[-1]]; cause = next((x for x in said if re.search(r'\berror(\s+[A-Z]+\d+)?\s*:', x, re.I)), said[-1] if said else lines[ends[-1]])
+        return ('Unreal build: ' + re.sub(r'^.*[\\/](?=[^\\/]+\(\d+)', '', cause))[:400]          # the file's name is enough: the log has its folder
     bad = [x for x in lines if re.search(r'\b\w*(error|exception)\b\s*[:\]]|^error|\bfatal\b|no space left|out of memory|cannot |could not |not found|no such file|failed|denied', x, re.I) and not x.startswith(('File "', 'raise ', 'Error: script failed'))]          # Blender's last line only says that there was an error
     if bad and 'CalledProcessError: ' in bad[-1]:          # Python only repeats the command it ran: what that command said itself is above the traceback
         start = max((i for i, x in enumerate(lines) if x.startswith('Traceback ')), default=0); said = lines[:start]
